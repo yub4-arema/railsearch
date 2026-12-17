@@ -1,6 +1,8 @@
 # railsearch
 Mechanical guardrails for autonomous AI research — free exploration, zero drift from the thesis.
 
+> **試作段階。** 再現テストは Linux と Windows で通っているが、本物の AI に研究を任せた確認と、macOS での確認はまだ。
+
 AI に研究を任せるためのテンプレート。**守るのは `rail/` の中だけで、外は全部自由。** AI の進め方は縛らず、目標とのすれ違いだけを機械で防ぐ。
 
 - **目標をすり替えられない:** 目標と検査コードは、最初に人間が1回だけ承認する。変わったら気づき、戻せる。

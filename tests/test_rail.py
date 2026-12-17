@@ -15,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "rail"
+# `rail` コマンドの代わり（入れなくても試せる）
+LAUNCH = f"import sys; sys.path.insert(0, {str(SRC.parent / 'cli')!r}); import railsearch; sys.exit(railsearch.main())"
 TMP = Path(tempfile.mkdtemp(prefix="rail-test-")).resolve()
 PASS = "only-human-knows"
 WIN = os.name == "nt"
@@ -421,6 +423,10 @@ def environment():
     print("\n環境")
     p = Project("env", goal("G1", "動く", check="python rail/checks/a.py"), {"rail/checks/a.py": MEASURE % "a", "rail/data/b.bin": "\0\n"})
     p.human("approve")
+    r = subprocess.run([sys.executable, "-c", LAUNCH, "status"], cwd=p.root / "rail/checks", env=ENV, capture_output=True)
+    ok("`rail` は下のフォルダからでも動き、結果も同じ", (r.returncode, r.stdout.decode("utf-8")) == p.ai("status"), r)
+    r = subprocess.run([sys.executable, "-c", LAUNCH, "status"], cwd=TMP, env=ENV, capture_output=True)
+    ok("研究のフォルダの外では、そう伝える", r.returncode == 2 and "rail/rail.py がありません" in r.stderr.decode("utf-8"), r)
     g = (p.root / "rail/goals.toml").read_text("utf-8")
     p.write("rail/goals.toml", g + goal("G2", "足した目標", "human"))
     p.ai("check")

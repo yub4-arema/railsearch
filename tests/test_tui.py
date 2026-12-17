@@ -12,7 +12,7 @@ import threading
 import time
 import unicodedata
 
-from test_rail import ENV, MEASURE, PASS, TMP, WIN, Project, goal, ok
+from test_rail import ENV, LAUNCH, MEASURE, PASS, TMP, WIN, Project, goal, ok
 import test_rail
 
 UP, DOWN, RIGHT, LEFT = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"
@@ -89,18 +89,18 @@ class Screen:
 
 
 class Session:
-    def __init__(self, project, env, rows=40, cols=90):
+    def __init__(self, project, env, rows=40, cols=90, cmd=None, cwd=None):
         self.screen, self.lock, self.alive = Screen(rows, cols), threading.Lock(), True
-        cmd = [sys.executable, "rail/rail.py"]
+        cmd, cwd = cmd or [sys.executable, "rail/rail.py"], cwd or project.root
         env = {**env, "TERM": "xterm-256color"}
         if WIN:
             import winpty
-            self.p = winpty.PtyProcess.spawn(cmd, cwd=str(project.root), env=env, dimensions=(rows, cols))
+            self.p = winpty.PtyProcess.spawn(cmd, cwd=str(cwd), env=env, dimensions=(rows, cols))
         else:
             import pty
             self.pid, self.fd = pty.fork()
             if self.pid == 0:
-                os.chdir(project.root)
+                os.chdir(cwd)
                 os.execve(cmd[0], cmd, env)
             self.resize(rows, cols)
         threading.Thread(target=self.pump, daemon=True).start()
@@ -468,6 +468,11 @@ def keys():
     s.wait("達成 0/1")
     s.press("q")
     ok("終わる", s.closed())
+
+    s = Session(p, ENV, cmd=[sys.executable, "-c", LAUNCH], cwd=p.root / "rail/docs")
+    s.wait("達成 0/1")
+    s.press("\x03")
+    ok("`rail` でも画面が開き、Ctrl+C で終わる", s.closed(), s.text())
 
     if not WIN:
         import pty

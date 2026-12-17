@@ -12,17 +12,21 @@ AI に研究を任せるためのテンプレート。**守るのは `rail/` の
 AI の種類は問わない。必要なのは Python 3.11 以上と OpenSSH（`ssh-keygen`）だけ。Linux、macOS、Windows 用。
 
 ## 始め方
-自分の端末（Windows なら PowerShell か cmd）で、次を動かすと画面が開く。
+最初に一度だけ、`rail` コマンドを入れる（[uv](https://docs.astral.sh/uv/) か pipx が要る）。
 
 ```
-python rail/rail.py
+uv tool install "git+https://github.com/yub4-arema/railsearch#subdirectory=cli"
 ```
+
+pipx なら `pipx install "git+https://github.com/yub4-arema/railsearch#subdirectory=cli"`。
+
+あとは研究のフォルダで、自分の端末（Windows なら PowerShell か cmd）に `rail` と打つと画面が開く。下のフォルダにいても、上へたどって `rail/` を探す。入れなくても `python rail/rail.py` で同じものが開く。
 
 矢印キーと Enter だけで、目標を書く、AI に指示する、承認する、質問に答える、達成と認めるまでできる。ファイルを直接編集する必要はない。
 
 AI をサンドボックスの中で動かすなら、`~/.rail/` への書き込みを許可しておく。
 
-1. このテンプレートからリポジトリを作る。既存の研究に入れるなら、`rail/` と `AGENTS.md`（必要なら `CLAUDE.md`、`GEMINI.md`）を写す。`tests/` は railsearch 自体のテストなので、消してよい。
+1. このテンプレートからリポジトリを作る。既存の研究に入れるなら、`rail/` と `AGENTS.md`（必要なら `CLAUDE.md`、`GEMINI.md`）を写す。`tests/` と `cli/` は railsearch 自体のものなので、消してよい。
 2. 画面の「1. 目標を書く」で、目標を自分の言葉で書く。例は空けておけば、AI が案を出す。
 3. 「2. AI に検査コードを書いてもらう」で AI と話す。AI を閉じると画面に戻る。
 4. 「3. 中身を見て承認する」で署名する。初回は鍵を作るので、AI に教えないパスフレーズを決める。
@@ -60,7 +64,7 @@ AI をサンドボックスの中で動かすなら、`~/.rail/` への書き込
 ## コマンド
 画面と同じことを、コマンドでもできる。AI はこちらを使う。
 
-`python rail/rail.py <名前>`（`python` がなければ `python3`）
+`rail <名前>`。`rail` を入れていなければ `python rail/rail.py <名前>`（`python` がなければ `python3`）。AI の説明（`rail/RULES.md`）は、入れていない PC でも動くように後者で書いてある。
 
 | 名前 | 使う人 | すること |
 |---|---|---|

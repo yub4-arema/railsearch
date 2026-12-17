@@ -92,7 +92,7 @@ class Project:
         q.root = TMP / name
         (TMP / home).mkdir(exist_ok=True)
         q.env = {**ENV, "HOME": str(TMP / home), "USERPROFILE": str(TMP / home)}
-        self._run(["git", "clone", "-q", str(TMP / "hub.git"), str(q.root)], self.env)
+        self._run(["git", "clone", "-q", "-c", "core.autocrlf=true", str(TMP / "hub.git"), str(q.root)], self.env)
         return q
 
     def home(self):
@@ -136,7 +136,7 @@ def accident():
     ok("合格した目標だけが達成。全体は未達あり", c == 1 and "[達成] G1" in o and "[未達] G3" in o and "達成 1/3" in o, o)
     p.ai("check")
     c, o = p.ai("status")
-    ok("放置した目標が、AI のメモなしでわかる", "⚠ 2 回検査して、一度も結果が動いていない" in o.split("G3 ")[1], o)
+    ok("放置した目標が、AI のメモなしでわかる", "⚠ 3 回検査して、一度も結果が動いていない" in o.split("G3 ")[1], o)
     ok("数値の動きが出る", "最初の数値 1" in o.split("G2 ")[0], o)
 
     p.write("lab/stop.py", "print(1)\n")
@@ -170,8 +170,12 @@ def accident():
     log = next(p.root.glob("rail/log/*.jsonl"))
     good = log.read_bytes()
     log.write_bytes(good.replace(b'"ok": false', b'"ok": true'))
+    mirror = next(p.home().glob("log/*.jsonl"))
     c, o = p.ai("status")
     ok("記録を書き換えても効かず、知らせて戻る", "控えから書き直しました" in o and "達成 0/3" in o and log.read_bytes() == good, o)
+    mirror.write_bytes(b"".join(good.splitlines(True)[:-2]))
+    c, o = p.ai("status")
+    ok("控えのほうが古くても、記録は減らない", c == 0 and log.read_bytes() == good, o)
 
     shutil.rmtree(p.root / "lab")
     c, o = p.ai("status")
@@ -204,6 +208,15 @@ def human_review():
     c, o = p.ai("review", "G1", "反応を早めた")
     c2, o2 = p.ai("status")
     ok("直した内容を添えて頼み直せる", c == 0 and "[人間確認待ち] G1" in o2 and "反応を早めた" in o2, o + o2)
+    p.human("reject", "G1", "声が小さい")
+    g = (p.root / "rail/goals.toml").read_text("utf-8")
+    p.write("rail/goals.toml", g.replace('"画面の表示だけ"', '"画面の表示だけ", "遅れて打つ"', 1))
+    p.human("approve")
+    c, o = p.ai("status")
+    ok("戻した後に例を足して承認しても、理由は全部残り、確認待ちに戻らない",
+       "[未達] G1" in o and "タイミングが遅い" in o and "声が小さい" in o, o)
+    ok("確認を一度も頼んでいない目標がわかる", "⚠ まだ一度も、人間に確認を頼んでいない" in o.split("G2 ")[1], o)
+    p.ai("review", "G1", "大きくした")
     c, o = p.human("accept", "G1")
     ok("人間が認めたら達成", c == 0 and "[達成] G1" in o, o)
     c, o = p.ai("review", "G2", "話してみて")
@@ -256,6 +269,13 @@ if n == 2:
     ok("引数でも渡せ、決めた回数で終わる", len(seen) == 3 and "[未達] G1" in seen[0] and "3 回で終わりました" in o, o)
 
 
+    p.ai("ask", "G1", "もう一つ")
+    p.write("rail/docs/new.md", "承認待ち")
+    (p.root / "seen.txt").unlink()
+    c, o = p.ai("loop", "--rounds", "3", "--", sys.executable, "ai.py")
+    ok("rail/ が承認待ちでも、進められる目標がなければ AI を起動しない", not (p.root / "seen.txt").exists(), o)
+
+
 def setup_rules():
     print("\n準備の決まり")
     check = "python rail/checks/a.py"
@@ -301,7 +321,8 @@ print("answer=" + ("はい" if sum(d["long"]) > sum(d["short"]) else "いいえ"
 def sharing():
     print("\n進捗の共有")
     a = Project("share", goal("G1", "一つ目", "auto+human", "python rail/checks/a.py") + goal("G2", "二つ目", check="python rail/checks/b.py"),
-                {"rail/checks/a.py": MEASURE % "a", "rail/checks/b.py": MEASURE % "b"})
+                {"rail/checks/a.py": MEASURE % "a", "rail/checks/b.py": MEASURE % "b",
+                 "rail/data/big.csv": "1,2\n" * 3_000_000})
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(TMP / "hub.git")], check=True)
     a.git("init", "-q", "-b", "main")
     a.git("config", "core.autocrlf", "true")
@@ -318,7 +339,7 @@ def sharing():
 
     b = a.clone("other", "home-b")
     c, o = b.ai("status")
-    ok("clone した人が、承認し直さずに同じ進捗を見られる", c == 0 and "[達成] G1" in o and "[保留] G2" in o and "どちらの意味か" in o, o)
+    ok("改行を変換する設定で clone しても、承認し直さずに同じ進捗を見られる", c == 0 and "[達成] G1" in o and "[保留] G2" in o and "どちらの意味か" in o, o)
     c, o = b.human("accept", "G1")
     ok("承認者の鍵がなければ、人間の操作はできない", c == 2 and "承認者の鍵がありません" in o, o)
     (b.root / "rail/goals.toml").unlink()
@@ -367,6 +388,12 @@ def sharing():
     a.git("pull", "-q")
     c, o = a.ai("status")
     ok("元の PC は、知らない鍵の承認に従わない", c == 3 and "承認者ではないので無視" in o and "二つ目" in o and "変わった: rail/goals.toml" in o, o)
+    third = a.clone("third", "home-c")
+    c, o = third.ai("status")
+    ok("新しく clone した人には、承認の鍵が2つあると知らせる", "2つ以上の鍵で承認" in o, o)
+    a.ai("restore")
+    c, o = a.human("approve")
+    ok("元の承認者は、承認し直して取り返せる", c == 0 and "承認しました" in o, o)
 
 
 def second_pc():
@@ -394,10 +421,12 @@ def environment():
     print("\n環境")
     p = Project("env", goal("G1", "動く", check="python rail/checks/a.py"), {"rail/checks/a.py": MEASURE % "a", "rail/data/b.bin": "\0\n"})
     p.human("approve")
-    f = p.root / "rail/checks/a.py"
-    f.write_bytes(f.read_bytes().replace(b"\n", b"\r\n"))
+    g = (p.root / "rail/goals.toml").read_text("utf-8")
+    p.write("rail/goals.toml", g + goal("G2", "足した目標", "human"))
+    p.ai("check")
+    p.human("approve")
     c, o = p.ai("status")
-    ok("git の改行変換を改ざんと間違えない", c == 0, o)
+    ok("目標を足しても、ほかの目標の放置の表示は消えない", "⚠ 2 回検査して、一度も" in o, o)
     (p.root / "rail/checks/__pycache__").mkdir()
     p.write("rail/checks/__pycache__/a.pyc", "x")
     ok("Python の一時ファイルを数えない", p.ai("status")[0] == 0)
@@ -405,7 +434,7 @@ def environment():
         outs = list(ex.map(lambda i: p.ai(*(["ask", "G1", f"質問{i}"] if i % 2 else ["check"])), range(16)))
     ev = [json.loads(x) for x in next(p.root.glob("rail/log/*.jsonl")).read_text("utf-8").splitlines()]
     qs = [e["question"] for e in ev if e["event"] == "ask"]
-    ok("8 本同時に使っても記録が混ざらない", len(qs) == len(set(qs)) == 8 and sum(e["event"] == "check" for e in ev) == 9
+    ok("8 本同時に使っても記録が混ざらない", len(qs) == len(set(qs)) == 8 and sum(e["event"] == "check" for e in ev) == 10
        and not any("Traceback" in o or "控えと違った" in o for _, o in outs), outs)
 
     data = p.root / "rail/data/b.bin"
@@ -422,6 +451,13 @@ def environment():
         data.chmod(0o600)
     if WIN or os.getuid():
         ok("読めないファイルを「無事」としない", c == 3 and "読めない: rail/data/b.bin" in o, o)
+    if not WIN and os.getuid():
+        p.home().chmod(0o500)
+        (p.home() / "lock").chmod(0o400)
+        c, o = p.ai("status")
+        p.home().chmod(0o700)
+        (p.home() / "lock").chmod(0o600)
+        ok("~/.rail に書けないときは、許可の仕方を伝える", c == 2 and "書き込みを許可" in o and "Traceback" not in o, o)
     if not WIN:
         spec = p.root / "rail/docs"
         shutil.rmtree(spec)

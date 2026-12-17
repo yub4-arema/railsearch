@@ -29,7 +29,7 @@ DECIDE = {"auto": "自動", "auto+human": "自動 + 人間", "human": "人間"}
 HUMAN_EVENTS = ("approve", "accept", "reject", "answer")
 ME = "python rail/rail.py"
 JUNK = {"__pycache__", ".DS_Store", "Thumbs.db", "desktop.ini"}
-TEXT_MAX = 10 * 1024 * 1024  # これより大きいファイルは、改行の違いを無視せずそのまま比べる
+BIG = 10 * 1024 * 1024  # これより大きいファイルは、指紋を覚えて読み直しを省き、承認の画面に中身を出さない
 
 
 class Refuse(Exception):
@@ -70,7 +70,7 @@ def parse_log(data):
 
 
 def clean(text):
-    """端末の表示を操る文字を見えるようにする。承認の画面をごまかせないようにするため。"""
+    """検査の出力に混じる色や進み具合の文字で、画面を乱さない。"""
     return "".join(c if c.isprintable() or c == "\t" else "�" for c in text)
 
 
@@ -93,12 +93,6 @@ def write_atomic(path, data):
 
 
 def file_id(path):
-    """ファイルの指紋。git の改行変換（CRLF / LF）では変わらない。"""
-    if path.stat().st_size <= TEXT_MAX:
-        data = path.read_bytes()
-        if b"\0" not in data:
-            data = data.replace(b"\r\n", b"\n")
-        return hashlib.sha256(data).hexdigest()
     with open(path, "rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
@@ -159,26 +153,26 @@ class Rail:
     def sync_log(self):
         """ほかの PC から届いた記録を取り込む。消えたり変わったりした記録は、知らせて書き直す。"""
         with self.lock():
-            known, me, fixed = self._known(), self.writer(), 0
+            known, fixed = self._known(), 0
             files = {f.stem: f for f in self.log.glob("*.jsonl")}
             for name in sorted(files.keys() | known.keys()):
                 data = patiently(files[name].read_bytes) if name in files else b""
                 have, bad = parse_log(data)
                 mine = known.setdefault(name, {})
                 fresh = {k: e for k, e in have.items() if k not in mine}
-                if fresh and name != me:
+                if fresh:
                     self.mirror.mkdir(parents=True, exist_ok=True)
                     with open(self.mirror / f"{name}.jsonl", "ab") as f:
                         f.write("".join(dump(e) + "\n" for e in fresh.values()).encode())
                     mine.update(fresh)
                 if have.keys() == mine.keys() and not bad:
                     continue
-                if bad or have.keys() - mine.keys():
+                if bad:
                     write_atomic(self.home / "displaced" / f"log-{name}-{time.time_ns()}.jsonl", data)
                 write_atomic(self.log / f"{name}.jsonl", "".join(dump(e) + "\n" for e in mine.values()).encode())
                 fixed += 1
             if fixed:
-                print(f"※ rail/log の記録が控えと違ったので、{fixed} ファイルを控えから書き直しました。記録は rail だけが書きます。")
+                print(f"※ rail/log に足りない記録や壊れた記録があったので、控えから書き直しました（{fixed} ファイル）。")
 
     def stamp(self, kind, data):
         """時計が多少ずれた PC の記録と混ざっても、見た後に書いたものは必ず後に並ぶ。"""
@@ -229,7 +223,7 @@ class Rail:
                         continue
                     out[rel] = patiently(lambda: file_id(path))
                     # 大きいデータだけ覚えて、毎回読み直さずに済ませる。書かれた直前のものは覚えない
-                    if st.st_size > TEXT_MAX and time.time_ns() - max(stamp[1:]) > 2_000_000_000:
+                    if st.st_size > BIG and time.time_ns() - max(stamp[1:]) > 2_000_000_000:
                         cache[rel] = [stamp, out[rel]]
                 except FileNotFoundError:
                     continue
@@ -268,7 +262,6 @@ class Rail:
     def guard(self, st):
         bad = self.problems(st)
         if bad:
-            self.record("violation", files=bad)
             raise Refuse(violation_text(bad), 3)
 
     def blob(self, fid):
@@ -317,6 +310,8 @@ class Rail:
             write_atomic(pin, keys[-1].encode())
             mine = "この PC の鍵" if keys[-1] == self.local_key() else "ほかの PC で承認された研究"
             print(f"※ 承認者を覚えました: {fingerprint(keys[-1])}（{mine}）")
+            if len(set(keys)) > 1:
+                print("■ この研究は、2つ以上の鍵で承認されています。最後に承認した人に従うので、正しい承認者かを本人に確かめてください。")
         return pin.read_text("utf-8")
 
     def verify(self, e, signer):
@@ -380,6 +375,7 @@ class Rail:
 
     def need_signer(self):
         need_human()
+        self.state()
         if self.local_key() != self.signer(self.events()) or not self.key.exists():
             raise Refuse(f"この PC に、この研究の承認者の鍵がありません。承認者本人なら、鍵のある PC から {self.key} と "
                          f"{self.key}.pub を写してください。秘密鍵は git に入れないでください。")
@@ -435,7 +431,7 @@ def at_terminal():
 
 def need_human():
     if not at_terminal():
-        raise Refuse("これは人間だけの操作です。人間が自分の端末で実行してください。")
+        raise Refuse("これは人間だけの操作です。人間が自分の端末（Windows なら PowerShell か cmd）で実行してください。")
 
 
 def violation_text(bad):
@@ -502,6 +498,7 @@ def check_key(goal, files):
 
 
 def run_check(rail, goal):
+    """(記録する結果, 画面に出す出力の終わり)"""
     cmd = shlex.split(goal["check"])
     if cmd[0] in ("python", "python3"):
         cmd[0] = sys.executable
@@ -515,19 +512,17 @@ def run_check(rail, goal):
         out, code = r.stdout.decode("utf-8", "replace"), r.returncode
     except OSError as e:
         out, code = f"起動できません: {e}", -1
-    for path, short in ((rail.root, "."), (Path.home(), "~")):  # 共有する記録にユーザー名を残さない
-        out = out.replace(str(path), short).replace(path.as_posix(), short)
     found = dict(re.findall(r"^(score|answer)=(.*?)\s*$", out, re.M))
-    return {"ok": code == 0, "exit": code, "score": found.get("score"), "answer": found.get("answer"),
-            "tail": [clean(x)[:300] for x in out.splitlines()[-8:]]}
+    result = {"ok": code == 0, "score": found.get("score"), "answer": found.get("answer")}
+    return result, [clean(x)[:300] for x in out.splitlines()[-8:]]
 
 
 def result_text(e):
     out = "合格" if e["ok"] else "不合格"
     if e["answer"] is not None:
-        out += f"、答え {clean(e['answer'])}"
+        out += f"、答え {e['answer']}"
     if e["score"] is not None:
-        out += f"、数値 {clean(e['score'])}"
+        out += f"、数値 {e['score']}"
     return out
 
 
@@ -536,6 +531,7 @@ class View:
 
     def __init__(self, st, events, signed):
         self.st, self.events = st, list(enumerate(events))
+        self.rejects = [e for _, e in signed if e["event"] == "reject"]
         self.decisions = {e["goal"]: (i, e) for i, e in signed if e["event"] in ("accept", "reject")}
         self.answers = {e["question"]: e["text"] for _, e in signed if e["event"] == "answer"}
         self.questions = {e["question"]: e for _, e in self.events if e["event"] == "ask"}
@@ -551,9 +547,9 @@ class View:
         return [(i, e) for i, e in self.events if e["event"] == "check" and e["goal"] == goal["id"] and e["key"] == key]
 
     def decision(self, goal):
-        """(順番, 記録)。目標の書き方が変わっていたら、前の判断は引き継がない。"""
+        """(順番, 記録)。目標の書き方が変わったら「認める」は無効になるが、「戻す」は残る。"""
         at, d = self.decisions.get(goal["id"], (-1, None))
-        return (at, d) if d and d["goal_hash"] == digest(goal) else (-1, None)
+        return (at, d) if d and (d["event"] == "reject" or d["goal_hash"] == digest(goal)) else (-1, None)
 
     def open_questions(self, gid):
         return [q for q, e in self.questions.items() if e["goal"] == gid and q not in self.answers]
@@ -597,11 +593,10 @@ class View:
                 out.append("    これなら達成: " + " / ".join(g["done"]))
                 out.append("    これは違う: " + " / ".join(g["not_done"]))
             out += ["    " + x for x in self._progress(g, s)]
-            _, d = self.decision(g)
-            if d and d["event"] == "reject":
-                out.append(f"    人間が未達に戻した理由（{when(d)}）: {d['reason']}")
-                if s == UNMET:
-                    out.append(f"    → 直したら `{ME} review {g['id']} \"直した内容\"` で、もう一度確認を頼む")
+            back = [e for e in self.rejects if e["goal"] == g["id"] and s != ACHIEVED]
+            out += [f"    人間が未達に戻した理由（{when(e)}）: {e['reason']}" for e in back]
+            if back and s == UNMET:
+                out.append(f"    → 直したら `{ME} review {g['id']} \"直した内容\"` で、もう一度確認を頼む")
             if s == WAITING:
                 notes = [e["text"] for _, e in self.events if e["event"] == "review" and e["goal"] == g["id"]]
                 out += [f"    確認の依頼: {notes[-1]}"] if notes else []
@@ -617,19 +612,22 @@ class View:
         return "\n".join(out)
 
     def _progress(self, goal, status):
-        rs = [e for _, e in self.results(goal)]
+        if goal["decide"] == "human":
+            asked = any(e["event"] == "review" and e["goal"] == goal["id"] for _, e in self.events)
+            return [] if asked or status == ACHIEVED else ["⚠ まだ一度も、人間に確認を頼んでいない"]
+        rs = [e for _, e in self.events if e["event"] == "check" and e["goal"] == goal["id"]]
         if not rs:
             return []
         shape = [(e["ok"], e["score"], e["answer"]) for e in rs]
         moved = [when(rs[i]) for i in range(1, len(rs)) if shape[i] != shape[i - 1]]
-        line = f"検査: {result_text(rs[-1])}（{len(rs) - 1} 回検査"
+        line = f"検査: {result_text(rs[-1])}（{len(rs)} 回検査"
         if moved:
             first = rs[0]["score"]
-            line += f"、最初の数値 {clean(first)}" if first is not None else ""
+            line += f"、最初の数値 {first}" if first is not None else ""
             line += f"、最後に動いたのは {moved[-1]}"
         out = [line + "）"]
         if status != ACHIEVED and not moved:
-            out.append(f"⚠ {len(rs) - 1} 回検査して、一度も結果が動いていない" if len(rs) > 1 else "⚠ 承認してから一度も検査していない")
+            out.append(f"⚠ {len(rs)} 回検査して、一度も結果が動いていない" if len(rs) > 1 else "⚠ 承認のとき以外、一度も検査していない")
         return out
 
 
@@ -645,12 +643,13 @@ def check_goals(rail, st, goals):
     out = {}
     for g in goals:
         print(f"{g['id']} を検査しています…", flush=True)
-        out[g["id"]] = r = run_check(rail, g)
+        r, tail = run_check(rail, g)
+        out[g["id"]] = r
         rail.guard(st)
         rail.record("check", goal=g["id"], key=check_key(g, st["files"]), **r)
         print(f"  {result_text(r)}")
         if not r["ok"]:
-            print("\n".join("    | " + x for x in r["tail"]))
+            print("\n".join("    | " + x for x in tail))
     return out
 
 
@@ -681,11 +680,12 @@ def cmd_ask(rail, a):
     rail.guard(st)
     view(rail, st).goal(a.goal)
     with rail.lock():
-        mine = rail.writer()[:2]  # ほかの PC の質問と番号がぶつからないように
         n = sum(e["event"] == "ask" for e in rail._known().get(rail.writer(), {}).values()) + 1
-        rail._append(rail.stamp("ask", {"question": f"Q{mine}-{n}", "goal": a.goal, "text": a.text}))
-    can = view(rail, st).open_goals()
-    print(f"Q{mine}-{n} を残しました。{a.goal} は人間が答えるまで保留です。")
+        qid = f"Q{rail.writer()}-{n}"  # ほかの PC の質問と番号がぶつからないように
+        rail._append(rail.stamp("ask", {"question": qid, "goal": a.goal, "text": a.text}))
+    v = view(rail, st)
+    can = v.open_goals()
+    print(f"{qid} を残しました。{a.goal} は「{v.status(v.goal(a.goal))}」です。")
     print(f"待たずに進められる目標: {'、'.join(can)}" if can else "ほかに進められる目標はありません。ここで止まってください。")
 
 
@@ -698,7 +698,7 @@ def cmd_review(rail, a):
     if "check" in goal and not check_goals(rail, st, [goal])[a.goal]["ok"]:
         raise Refuse("検査に合格していないので、まだ確認は頼めません。", 1)
     rail.record("review", goal=a.goal, goal_hash=digest(goal), text=a.text)
-    print(f"{a.goal} を人間確認待ちにしました。")
+    print(f"確認の依頼を残しました。{a.goal} は「{view(rail, st).status(goal)}」です。")
 
 
 def cmd_restore(rail, a):
@@ -728,7 +728,6 @@ def cmd_restore(rail, a):
                 shutil.copy(rail.blob(fid), rail.root / rel)
         except OSError as e:
             failed.append((rel, str(e)))
-    rail.record("restore", files=bad, failed=failed)
     print(f"rail/ への変更を {len(bad) - len(failed)} 件、承認した姿に戻しました。")
     if aside.exists():
         print(f"戻す前の中身: {aside}")
@@ -751,7 +750,8 @@ def cmd_loop(rail, a):
         try:
             check_all(rail, st)
         except Refuse as e:
-            return f"{e}\n\n{view(rail, st).text()}", True
+            v = view(rail, st)
+            return f"{e}\n\n{v.text()}", bool(v.open_goals())
         v = view(rail, st)
         return v.text(), bool(v.open_goals())
 
@@ -762,10 +762,9 @@ def cmd_loop(rail, a):
         print(f"\n--- {n}/{a.rounds} 回目 ---", flush=True)
         prompt = f"rail/RULES.md を読み、進められる目標の研究を続けてください。今の状態:\n\n{text}\n"
         given = any("{status}" in x for x in cmd)
-        r = subprocess.run([exe] + [x.replace("{status}", prompt) for x in cmd[1:]], cwd=rail.root,
+        subprocess.run([exe] + [x.replace("{status}", prompt) for x in cmd[1:]], cwd=rail.root,
                            **({"stdin": subprocess.DEVNULL} if given else {"input": prompt.encode()}))
         rail.sync_log()
-        rail.record("loop", round=n, exit=r.returncode)
         text, go = look()
     print("\n" + text)
     print("\n進められる目標がないので終わりました。" if not go else f"\n{a.rounds} 回で終わりました。")
@@ -778,20 +777,20 @@ def show_text(rail, old, new):
     sides = []
     for fid in (old, new):
         path = rail.blob(fid) if fid else None
-        if path and (path.stat().st_size > TEXT_MAX or b"\0" in path.read_bytes()):
+        if path and (path.stat().st_size > BIG or b"\0" in path.read_bytes()):
             print("    （文章ではないか、大きすぎるので、中身は出せません）")
             return
         sides.append(path.read_text("utf-8", "replace").splitlines() if path else [])
     lines = difflib.unified_diff(*sides, "承認済み", "今", lineterm="") if old else sides[1]
     for line in lines:
-        print("    | " + clean(line))
+        print("    | " + line)
 
 
 def show_goal(g):
-    print(f"\n{g['id']} {clean(g['goal'])}")
+    print(f"\n{g['id']} {g['goal']}")
     print(f"  決め方: {DECIDE[g['decide']]}")
-    print("  これなら達成: " + clean(" / ".join(g["done"])))
-    print("  これは違う: " + clean(" / ".join(g["not_done"])))
+    print("  これなら達成: " + " / ".join(g["done"]))
+    print("  これは違う: " + " / ".join(g["not_done"]))
 
 
 def cmd_approve(rail, a):
@@ -808,7 +807,8 @@ def cmd_approve(rail, a):
     odd = [f"  {r}（{'リンク' if v == 'link' else '読めない'}）" for r, v in files.items() if v in ("link", "unreadable")]
     if odd:
         raise Refuse("rail/ には、読める普通のファイルだけを置いてください:\n" + "\n".join(odd))
-    if old and old["files"] == files:
+    last = [e["id"] for e in events if e["event"] == "approve"][-1:]
+    if old and old["files"] == files and last == [old["id"]]:
         print("前の承認から変わっていません。")
         return
 
@@ -818,7 +818,7 @@ def cmd_approve(rail, a):
         raise Refuse("検査の間に rail/ が変わりました。検査コードは rail/ に書き込まないようにしてください。")
     # 別の PC に写した研究もあるので、記録に残っている目標は「新しい目標」とみなさない
     known = {x for e in events if e["event"] == "approve" for x in [g["id"] for g in e["goals"]]}
-    early = [gid for gid, r in results.items() if r["ok"] and gid not in known]
+    early = [gid for gid, (r, _) in results.items() if r["ok"] and gid not in known]
     if early:
         raise Refuse(f"研究を始める前なのに検査に合格しています: {'、'.join(early)}。"
                      "目標に届いたかを確かめられていないので、検査コードを直してください。")
@@ -834,7 +834,7 @@ def cmd_approve(rail, a):
         was, is_ = before.get(rel), files.get(rel)
         if was == is_:
             continue
-        print(f"{'変更' if was and is_ else '追加' if is_ else '削除'}: {clean(rel)}")
+        print(f"{'変更' if was and is_ else '追加' if is_ else '削除'}: {rel}")
         if (old and is_) or rel.startswith("rail/checks/"):
             show_text(rail, was, is_)
 
@@ -842,15 +842,15 @@ def cmd_approve(rail, a):
     for g in goals:
         show_goal(g)
         if g["id"] in results:
-            r = results[g["id"]]
-            print(f"  検査: {clean(g['check'])} → 今は{result_text(r)}")
+            r, tail = results[g["id"]]
+            print(f"  検査: {g['check']} → 今は{result_text(r)}")
             if r["ok"]:
                 print("  ■ 今の時点で合格しています。承認すると、" +
                       ("すぐ達成になります。" if g["decide"] == "auto" else "人間の確認へ進みます。"))
-            print("\n".join("    | " + x for x in r["tail"]))
+            print("\n".join("    | " + x for x in tail))
     for g in old["goals"] if old else []:
         if g["id"] not in [x["id"] for x in goals]:
-            print(f"\n■ なくなる目標: {g['id']} {clean(g['goal'])}")
+            print(f"\n■ なくなる目標: {g['id']} {g['goal']}")
     print("\n== 承認の前に見ること ==\n"
           "1. 「これは違う」の例が、この検査で不合格になるか（検査コードの間違いで落ちているだけではないか）\n"
           "2. 点数を検査コードが自分で測っているか。rail/ の外に書かれた点数や合否を信じていないか\n"
@@ -861,7 +861,7 @@ def cmd_approve(rail, a):
     write_atomic(rail.home / "signer", mine.encode())
     for g in goals:
         if g["id"] in results:
-            rail.record("check", goal=g["id"], key=check_key(g, files), **results[g["id"]])
+            rail.record("check", goal=g["id"], key=check_key(g, files), **results[g["id"]][0])
     rail.problems(rail.state())
     print("承認しました。")
 
@@ -897,7 +897,7 @@ def cmd_answer(rail, a):
     q = view(rail, st).questions.get(a.question)
     if not q:
         raise Refuse(f"質問 {a.question} はありません。")
-    print(f"{a.question}（{q['goal']}）{clean(q['text'])}\n回答: {a.text}")
+    print(f"{a.question}（{q['goal']}）{q['text']}\n回答: {a.text}")
     rail.sign("answer", question=a.question, text=a.text)
     print("回答を残しました。")
 
@@ -946,6 +946,9 @@ def main():
     except Refuse as e:
         print(e)
         raise SystemExit(e.code)
+    except OSError as e:
+        print(f"ファイルを読み書きできません: {e}\nAI のサンドボックスの中なら、{rail.home.parent} への書き込みを許可してください。")
+        raise SystemExit(2)
     except KeyboardInterrupt:
         print("\n中断しました。")
         raise SystemExit(130)

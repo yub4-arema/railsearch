@@ -104,6 +104,8 @@ class Rail:
         self.home = Path.home() / ".rail" / f"{self.root.name}-{digest(str(self.root))[:10]}"
         self.mirror = self.home / "log"
         self.log = self.root / "rail/log"
+        self.before_sign = lambda: True  # 画面（tui.py）が差し替える。署名する前に中身を見せる
+        self.terminal = contextlib.nullcontext  # 同じく、パスフレーズを打つ間だけ端末を空ける
 
     # ---- 記録 ----
 
@@ -291,7 +293,8 @@ class Rail:
     def ssh(self, *args, data=None, quiet=False):
         env = {k: v for k, v in os.environ.items() if k != "SSH_AUTH_SOCK"}  # agent に署名させない
         try:
-            return subprocess.run(["ssh-keygen", *args], input=data, capture_output=quiet, env=env)
+            with contextlib.nullcontext() if quiet else self.terminal():
+                return subprocess.run(["ssh-keygen", *args], input=data, capture_output=quiet, env=env)
         except FileNotFoundError:
             raise Refuse("ssh-keygen が見つかりません。OpenSSH を入れてください。")
 
@@ -358,6 +361,8 @@ class Rail:
 
     def sign(self, kind, **data):
         """人間の操作を、署名を付けて記録する。"""
+        if not self.before_sign():
+            raise Refuse("やめました。何も変えていません。")
         with self.lock():
             body = self.stamp(kind, {**data, "signer": self.local_key()})
         tmp = self.home / f"sign.{os.getpid()}"
@@ -366,7 +371,7 @@ class Rail:
             tmp.write_bytes(dump(body).encode())
             print("\nよければ鍵のパスフレーズを入力してください（やめるなら Ctrl+C）。", flush=True)
             if self.ssh("-q", "-Y", "sign", "-n", "railsearch", "-f", str(self.key), str(tmp)).returncode or not sig.exists():
-                raise Refuse("署名されなかったので、何も変えていません。")
+                raise Refuse("署名されなかったので、何も変えていません（パスフレーズが違うか、途中でやめたため）。")
             with self.lock():
                 self._append({**body, "sig": sig.read_text("utf-8").replace("\r\n", "\n")})
         finally:
@@ -761,6 +766,8 @@ def cmd_loop(rail, a):
             break
         print(f"\n--- {n}/{a.rounds} 回目 ---", flush=True)
         prompt = f"rail/RULES.md を読み、進められる目標の研究を続けてください。今の状態:\n\n{text}\n"
+        if a.say:
+            prompt += f"\n人間からの指示: {a.say}\n"
         given = any("{status}" in x for x in cmd)
         subprocess.run([exe] + [x.replace("{status}", prompt) for x in cmd[1:]], cwd=rail.root,
                            **({"stdin": subprocess.DEVNULL} if given else {"input": prompt.encode()}))
@@ -916,7 +923,7 @@ def main():
     here = Path(__file__).resolve().parent
     copy = here / "root"  # ~/.rail の控えから動かしたとき
     root = copy.read_text("utf-8") if copy.exists() else here.parent
-    p = argparse.ArgumentParser(prog="rail", description="守るのは rail/ の中だけ。外は全部自由。")
+    p = argparse.ArgumentParser(prog="rail", description="守るのは rail/ の中だけ。外は全部自由。端末で引数なしに動かすと、画面が開く。")
     sub = p.add_subparsers(dest="name", required=True)
     commands = [
         ("status", cmd_status, "目標の状態を出す", []),
@@ -935,11 +942,16 @@ def main():
         s.set_defaults(fn=fn)
         if args is None:
             s.add_argument("--rounds", type=int, required=True, help="最大の回数")
+            s.add_argument("--say", help="AI への指示")
             s.add_argument("command", nargs=argparse.REMAINDER)
         for x in args or []:
             s.add_argument(x, type=text_arg)
-    a = p.parse_args()
     rail = Rail(root)
+    if len(sys.argv) == 1 and not copy.exists() and at_terminal() and sys.stdout.isatty():
+        sys.dont_write_bytecode = True
+        import tui
+        raise SystemExit(tui.main(argparse.Namespace(**globals()), rail))
+    a = p.parse_args()
     try:
         rail.sync_log()
         a.fn(rail, a)

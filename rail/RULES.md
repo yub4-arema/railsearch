@@ -22,7 +22,7 @@
 - 人間の確認が要る目標は `python rail/rail.py review G1 "見てほしいこと"` で頼む。戻されたら、理由を読んで直し、直した内容を添えてもう一度頼む。
 - `rail/` が変わったと出たら `python rail/rail.py restore` で戻し、何をしたかを人間に伝える。変更が必要なら、理由を伝えて `approve` を頼む。
 - 進捗は `rail/log/` に残る。コミットするときは一緒に入れ、自分では書き換えない。
-- `approve`、`accept`、`reject`、`answer` は人間だけが使う。`~/.rail/` には触らない。
+- `approve`、`accept`、`reject`、`answer` は人間だけが使う。人間は、引数なしの `python rail/rail.py` で開く画面から操作する。AI は開かない。`~/.rail/` には触らない。
 
 ## マナー（機械では確かめない）
 - コードにはテストを書く。テストはコードの漏れを見るもので、目標の達成とは別。

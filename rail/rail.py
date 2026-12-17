@@ -831,6 +831,19 @@ def cmd_approve(rail, a):
                      "目標に届いたかを確かめられていないので、検査コードを直してください。")
     rail.keep(files)
 
+    print("\n== 目標 ==")
+    for g in goals:
+        show_goal(g)
+        if g["id"] in results:
+            r, tail = results[g["id"]]
+            print(f"  検査: {g['check']} → 今は{result_text(r)}")
+            if r["ok"]:
+                print("  ■ 今の時点で合格しています。承認すると、" +
+                      ("すぐ達成になります。" if g["decide"] == "auto" else "人間の確認へ進みます。"))
+            print("\n".join("    | " + x for x in tail))
+    for g in old["goals"] if old else []:
+        if g["id"] not in [x["id"] for x in goals]:
+            print(f"\n■ なくなる目標: {g['id']} {g['goal']}")
     before = old["files"] if old else {}
     if old:
         print("\n== 前の承認との違い ==")
@@ -845,19 +858,6 @@ def cmd_approve(rail, a):
         if (old and is_) or rel.startswith("rail/checks/"):
             show_text(rail, was, is_)
 
-    print("\n== 目標 ==")
-    for g in goals:
-        show_goal(g)
-        if g["id"] in results:
-            r, tail = results[g["id"]]
-            print(f"  検査: {g['check']} → 今は{result_text(r)}")
-            if r["ok"]:
-                print("  ■ 今の時点で合格しています。承認すると、" +
-                      ("すぐ達成になります。" if g["decide"] == "auto" else "人間の確認へ進みます。"))
-            print("\n".join("    | " + x for x in tail))
-    for g in old["goals"] if old else []:
-        if g["id"] not in [x["id"] for x in goals]:
-            print(f"\n■ なくなる目標: {g['id']} {g['goal']}")
     print("\n== 承認の前に見ること ==\n"
           "1. 「これは違う」の例が、この検査で不合格になるか（検査コードの間違いで落ちているだけではないか）\n"
           "2. 点数を検査コードが自分で測っているか。rail/ の外に書かれた点数や合否を信じていないか\n"

@@ -326,16 +326,20 @@ class UI:
     def page(self, title, text, buttons=("戻る",)):
         """長い文を見せて、下のボタンで選ばせる。最初は一番左（やめる側）にいる。番号を返す。"""
         scroll = pick = 0
+        end = len(buttons) < 2  # 署名などの選択肢は、最後まで読むまで押せない
         while True:
             rows, cols = self.size()
             lines = self.lines([t if isinstance(t, tuple) else (t, self.tint(t)) for t in text], cols - 3)
             room = max(rows - 5, 1)
             last = max(0, len(lines) - room)
             scroll = max(0, min(scroll, last))
+            end = end or scroll == last
             parts = self.frame(title, "↑↓ PgUp/PgDn 送る   " + ("←→ 選ぶ   Enter 決める   Esc やめる" if len(buttons) > 1 else "Enter/Esc 戻る"))
             parts += [(2 + r, 1, paint(x, s)) for r, (x, s) in enumerate(lines[scroll:scroll + room])]
             bar = "  ".join(paint(f"[ {b} ]", "rev bold" if i == pick else "") for i, b in enumerate(buttons))
             left = f"   あと {last - scroll} 行" if scroll < last else ""
+            if not end:
+                left += "   最後まで読むと選べます（End で末尾）"
             parts.append((rows - 2, 1, bar + paint(left, "yellow")))
             self.term.draw(self.blank(parts, rows))
             key = self.term.key(2)
@@ -350,7 +354,8 @@ class UI:
             elif key in ("left", "shift-tab"):
                 pick = max(pick - 1, 0) if key == "left" else (pick - 1) % len(buttons)
             elif key == "enter":
-                return pick
+                if end or pick == 0:
+                    return pick
             elif key in ("esc", "q"):
                 return 0
             elif key == "ctrl-c":

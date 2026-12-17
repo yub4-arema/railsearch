@@ -1,0 +1,2 @@
+# 進捗の記録。git が書き換えず、同じファイルが両側で伸びても衝突させない
+log/*.jsonl -text merge=union

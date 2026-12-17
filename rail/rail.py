@@ -4,12 +4,14 @@
 Python 3.11 以上と OpenSSH (ssh-keygen) だけで動く。
 """
 import argparse
+import base64
 import contextlib
 import difflib
 import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -24,8 +26,8 @@ except ImportError:
 
 ACHIEVED, WAITING, HELD, UNMET = "達成", "人間確認待ち", "保留", "未達"
 DECIDE = {"auto": "自動", "auto+human": "自動 + 人間", "human": "人間"}
+HUMAN_EVENTS = ("approve", "accept", "reject", "answer")
 ME = "python rail/rail.py"
-LOG = "rail/log/events.jsonl"
 JUNK = {"__pycache__", ".DS_Store", "Thumbs.db", "desktop.ini"}
 TEXT_MAX = 10 * 1024 * 1024  # これより大きいファイルは、改行の違いを無視せずそのまま比べる
 
@@ -46,8 +48,25 @@ def digest(obj):
     return hashlib.sha256(dump(obj).encode()).hexdigest()
 
 
-def now():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+def when(e):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(e["t"] / 1000))
+
+
+def parse_log(data):
+    """記録の行を読む。({id: 記録}, 読めないか書き換えられた行の数)"""
+    good, bad = {}, 0
+    for line in data.decode("utf-8", "replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+            eid = e.pop("id")
+            if digest(e) != eid or not isinstance(e["t"], int):
+                raise ValueError
+            good[eid] = {**e, "id": eid}
+        except (ValueError, KeyError, AttributeError, TypeError):
+            bad += 1
+    return good, bad
 
 
 def clean(text):
@@ -89,9 +108,8 @@ class Rail:
         self.root = Path(root).resolve()
         self.key = Path.home() / ".rail" / "key"
         self.home = Path.home() / ".rail" / f"{self.root.name}-{digest(str(self.root))[:10]}"
-        self.approved = self.home / "approved.json"
-        self.mirror = self.home / "events.jsonl"
-        self.log = self.root / LOG
+        self.mirror = self.home / "log"
+        self.log = self.root / "rail/log"
 
     # ---- 記録 ----
 
@@ -119,37 +137,63 @@ class Rail:
                 fcntl.flock(f, fcntl.LOCK_EX)
                 yield
 
+    # 記録は作業フォルダごとに1ファイル。git で衝突せず、ほかの PC の記録は合わせて読むだけで済む。
+    # ~/.rail の控えを正とし、rail/log はそれを共有するための写し。
+
+    def writer(self):
+        path = self.home / "writer"
+        if not path.exists():
+            write_atomic(path, secrets.token_hex(4).encode())
+        return path.read_text("utf-8")
+
+    def _known(self):
+        return {f.stem: parse_log(f.read_bytes())[0] for f in sorted(self.mirror.glob("*.jsonl"))}
+
+    def _events(self):
+        return sorted((e for es in self._known().values() for e in es.values()), key=lambda e: (e["t"], e["id"]))
+
     def events(self):
-        src = self.mirror if self.mirror.exists() else self.log
-        if not src.exists():
-            return []
-        return [json.loads(x) for x in src.read_text("utf-8").splitlines() if x.strip()]
+        with self.lock():
+            return self._events()
 
     def sync_log(self):
-        """記録は ~/.rail の控えが正。rail/log が消えたり変わったりしていたら、知らせて書き直す。"""
+        """ほかの PC から届いた記録を取り込む。消えたり変わったりした記録は、知らせて書き直す。"""
         with self.lock():
-            if not self.mirror.exists():
-                if self.log.exists():
-                    write_atomic(self.mirror, self.log.read_bytes().replace(b"\r\n", b"\n"))
-                return
-            good = self.mirror.read_bytes()
-            have = self.log.read_bytes() if self.log.exists() else None
-            if have is not None and have.replace(b"\r\n", b"\n") == good:
-                return
-            if have:
-                write_atomic(self.home / "displaced" / f"events-{time.time_ns()}.jsonl", have)
-            write_atomic(self.log, good)
-            print(f"※ {LOG} が控えと違ったので、控えから書き直しました。記録は rail だけが書きます。")
+            known, me, fixed = self._known(), self.writer(), 0
+            files = {f.stem: f for f in self.log.glob("*.jsonl")}
+            for name in sorted(files.keys() | known.keys()):
+                data = patiently(files[name].read_bytes) if name in files else b""
+                have, bad = parse_log(data)
+                mine = known.setdefault(name, {})
+                fresh = {k: e for k, e in have.items() if k not in mine}
+                if fresh and name != me:
+                    self.mirror.mkdir(parents=True, exist_ok=True)
+                    with open(self.mirror / f"{name}.jsonl", "ab") as f:
+                        f.write("".join(dump(e) + "\n" for e in fresh.values()).encode())
+                    mine.update(fresh)
+                if have.keys() == mine.keys() and not bad:
+                    continue
+                if bad or have.keys() - mine.keys():
+                    write_atomic(self.home / "displaced" / f"log-{name}-{time.time_ns()}.jsonl", data)
+                write_atomic(self.log / f"{name}.jsonl", "".join(dump(e) + "\n" for e in mine.values()).encode())
+                fixed += 1
+            if fixed:
+                print(f"※ rail/log の記録が控えと違ったので、{fixed} ファイルを控えから書き直しました。記録は rail だけが書きます。")
+
+    def stamp(self, kind, data):
+        """時計が多少ずれた PC の記録と混ざっても、見た後に書いたものは必ず後に並ぶ。"""
+        last = max((e["t"] for e in self._events()), default=0)
+        return {"t": max(time.time_ns() // 1_000_000, last + 1), "event": kind, **data}
 
     def record(self, kind, **data):
         with self.lock():
-            return self._append(kind, data)
+            self._append(self.stamp(kind, data))
 
-    def _append(self, kind, data):
-        line = (dump({"time": now(), "event": kind, **data}) + "\n").encode()
-        for path in (self.mirror, self.log):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "ab") as f:
+    def _append(self, body):
+        line = (dump({**body, "id": digest(body)}) + "\n").encode()
+        for folder in (self.mirror, self.log):
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(folder / f"{self.writer()}.jsonl", "ab") as f:
                 f.write(line)
 
     # ---- rail/ の見張り ----
@@ -212,6 +256,13 @@ class Rail:
                 out.append(("増えた", rel))
             elif want[rel] != have[rel]:
                 out.append(("変わった", rel))
+        # 承認どおりのものは控える。clone や pull で届いた分も、ここで控えができる
+        self.keep({rel: fid for rel, fid in want.items() if have.get(rel) == fid})
+        body = want.get("rail/rail.py")
+        copy = self.home / "rail.py"
+        if body and self.blob(body).exists() and (not copy.exists() or file_id(copy) != body):
+            shutil.copyfile(self.blob(body), copy)  # 本体が壊れて動かなくても restore できるように
+            write_atomic(self.home / "root", str(self.root).encode())
         return out
 
     def guard(self, st):
@@ -251,34 +302,88 @@ class Rail:
         except FileNotFoundError:
             raise Refuse("ssh-keygen が見つかりません。OpenSSH を入れてください。")
 
+    def local_key(self):
+        """この PC の公開鍵。コメントは含めない。"""
+        pub = Path(f"{self.key}.pub")
+        return " ".join(pub.read_text("utf-8").split()[:2]) if pub.exists() else None
+
+    def signer(self, events):
+        """この研究の承認者。最初に見た鍵を覚え、後から別の鍵に変わっても従わない。"""
+        pin = self.home / "signer"
+        if not pin.exists():
+            keys = [e["signer"] for e in events if e["event"] == "approve" and self.verify(e, e["signer"])]
+            if not keys:
+                return None
+            write_atomic(pin, keys[-1].encode())
+            mine = "この PC の鍵" if keys[-1] == self.local_key() else "ほかの PC で承認された研究"
+            print(f"※ 承認者を覚えました: {fingerprint(keys[-1])}（{mine}）")
+        return pin.read_text("utf-8")
+
+    def verify(self, e, signer):
+        if not e.get("sig") or e.get("signer") != signer:
+            return False
+        done = self.home / "verified"
+        mark = digest([e["id"], signer])
+        if done.exists() and mark in done.read_text("utf-8").split():
+            return True
+        body = {k: v for k, v in e.items() if k not in ("id", "sig")}
+        tmp = self.home / f"verify.{os.getpid()}"
+        sig = Path(f"{tmp}.sig")
+        try:
+            tmp.write_bytes(f"human {signer}\n".encode())
+            sig.write_bytes(e["sig"].encode())
+            r = self.ssh("-Y", "verify", "-f", str(tmp), "-I", "human", "-n", "railsearch", "-s", str(sig),
+                         data=dump(body).encode(), quiet=True)
+        finally:
+            tmp.unlink(missing_ok=True)
+            sig.unlink(missing_ok=True)
+        if r.returncode:
+            return False
+        with open(done, "a", encoding="utf-8") as f:
+            f.write(mark + "\n")
+        return True
+
+    def signed(self, events):
+        """承認者の署名がある、人間の操作だけ。[(順番, 記録)]"""
+        signer = self.signer(events)
+        return [(i, e) for i, e in enumerate(events) if e["event"] in HUMAN_EVENTS and self.verify(e, signer)]
+
     def state(self):
-        """署名を確かめた、承認済みの状態。"""
-        if not self.approved.exists():
+        """承認者が最後に承認した姿。"""
+        events = self.events()
+        ok = [e for _, e in self.signed(events) if e["event"] == "approve"]
+        seen = [e for e in events if e["event"] == "approve"]
+        if not ok:
             raise Refuse("まだ承認されていません。rail/goals.toml と rail/checks/ を用意し、"
                          f"人間が自分の端末で `{ME} approve` を実行してください。書き方は rail/RULES.md。")
-        data = self.approved.read_bytes()
-        pub = Path(f"{self.key}.pub")
-        signers = self.home / "signers"
-        line = ("human " + pub.read_text("utf-8")).encode() if pub.exists() else b""
-        if not signers.exists() or signers.read_bytes() != line:
-            write_atomic(signers, line)
-        r = self.ssh("-Y", "verify", "-f", str(signers), "-I", "human", "-n", "railsearch",
-                     "-s", f"{self.approved}.sig", data=data, quiet=True)
-        st = json.loads(data) if r.returncode == 0 else {}
-        if st.get("root") != str(self.root):
-            raise Refuse(f"承認の署名が合いません。人間が `{ME} approve` で承認し直してください。", 3)
-        return st
+        if seen[-1]["id"] != ok[-1]["id"]:
+            print(f"※ 別の鍵（{fingerprint(seen[-1]['signer'])}）の承認があります。この研究の承認者ではないので無視しました。\n"
+                  f"  承認者が変わったと本人に確かめられたら、人間が {self.home / 'signer'} を消してください。")
+        return ok[-1]
 
-    def sign(self, st):
-        new = self.home / "approved.new"
-        sig = Path(f"{new}.sig")
-        sig.unlink(missing_ok=True)
-        new.write_bytes(dump(st).encode())
-        print("\nよければ鍵のパスフレーズを入力してください（やめるなら Ctrl+C）。", flush=True)
-        if self.ssh("-q", "-Y", "sign", "-n", "railsearch", "-f", str(self.key), str(new)).returncode or not sig.exists():
-            raise Refuse("署名されなかったので、何も変えていません。")
-        sig.replace(f"{self.approved}.sig")
-        new.replace(self.approved)
+    def sign(self, kind, **data):
+        """人間の操作を、署名を付けて記録する。"""
+        with self.lock():
+            body = self.stamp(kind, {**data, "signer": self.local_key()})
+        tmp = self.home / f"sign.{os.getpid()}"
+        sig = Path(f"{tmp}.sig")
+        try:
+            tmp.write_bytes(dump(body).encode())
+            print("\nよければ鍵のパスフレーズを入力してください（やめるなら Ctrl+C）。", flush=True)
+            if self.ssh("-q", "-Y", "sign", "-n", "railsearch", "-f", str(self.key), str(tmp)).returncode or not sig.exists():
+                raise Refuse("署名されなかったので、何も変えていません。")
+            with self.lock():
+                self._append({**body, "sig": sig.read_text("utf-8").replace("\r\n", "\n")})
+        finally:
+            tmp.unlink(missing_ok=True)
+            sig.unlink(missing_ok=True)
+
+    def need_signer(self):
+        need_human()
+        if self.local_key() != self.signer(self.events()) or not self.key.exists():
+            raise Refuse(f"この PC に、この研究の承認者の鍵がありません。承認者本人なら、鍵のある PC から {self.key} と "
+                         f"{self.key}.pub を写してください。秘密鍵は git に入れないでください。")
+        self.check_key()
 
     def ensure_key(self):
         if not self.key.exists():
@@ -287,9 +392,33 @@ class Rail:
             self.ssh("-q", "-t", "ed25519", "-C", "railsearch", "-f", str(self.key))
             if not self.key.exists():
                 raise Refuse("鍵を作れませんでした。")
-        if self.ssh("-y", "-P", "", "-f", str(self.key), quiet=True).returncode == 0:
+        if not self.local_key():
+            raise Refuse(f"{self.key}.pub がありません。鍵と一緒に写してください。")
+        self.check_key()
+
+    def check_key(self):
+        def load():
+            return self.ssh("-y", "-P", "", "-f", str(self.key), quiet=True)
+        r = load()
+        if b"UNPROTECTED" in r.stderr:  # 別の PC から写した鍵は権限が緩く、ssh-keygen が使わせてくれない
+            if os.name == "nt":
+                me = f"{os.environ.get('USERDOMAIN', '.')}\\{os.environ['USERNAME']}"
+                for args in (["/reset"], ["/inheritance:r", "/grant:r", f"{me}:F"]):
+                    subprocess.run(["icacls", str(self.key), *args], capture_output=True)
+            else:
+                self.key.chmod(0o600)
+            r = load()
+            if b"UNPROTECTED" in r.stderr:
+                raise Refuse(f"{self.key} をほかのユーザーも読める状態です。自分だけが読めるように権限を直してください。")
+        if r.returncode == 0:
             raise Refuse(f"{self.key} にパスフレーズがなく、AI も承認できてしまいます。"
                          f"`ssh-keygen -p -f \"{self.key}\"` で付けてから、やり直してください。")
+
+
+def fingerprint(pub):
+    """ssh-keygen -l と同じ形の指紋。"""
+    raw = hashlib.sha256(base64.b64decode(pub.split()[1])).digest()
+    return "SHA256:" + base64.b64encode(raw).decode().rstrip("=")
 
 
 def at_terminal():
@@ -386,6 +515,8 @@ def run_check(rail, goal):
         out, code = r.stdout.decode("utf-8", "replace"), r.returncode
     except OSError as e:
         out, code = f"起動できません: {e}", -1
+    for path, short in ((rail.root, "."), (Path.home(), "~")):  # 共有する記録にユーザー名を残さない
+        out = out.replace(str(path), short).replace(path.as_posix(), short)
     found = dict(re.findall(r"^(score|answer)=(.*?)\s*$", out, re.M))
     return {"ok": code == 0, "exit": code, "score": found.get("score"), "answer": found.get("answer"),
             "tail": [clean(x)[:300] for x in out.splitlines()[-8:]]}
@@ -403,8 +534,10 @@ def result_text(e):
 class View:
     """署名済みの承認と記録から、目標の今の状態を組み立てる。"""
 
-    def __init__(self, st, events):
+    def __init__(self, st, events, signed):
         self.st, self.events = st, list(enumerate(events))
+        self.decisions = {e["goal"]: (i, e) for i, e in signed if e["event"] in ("accept", "reject")}
+        self.answers = {e["question"]: e["text"] for _, e in signed if e["event"] == "answer"}
         self.questions = {e["question"]: e for _, e in self.events if e["event"] == "ask"}
 
     def goal(self, gid):
@@ -418,23 +551,25 @@ class View:
         return [(i, e) for i, e in self.events if e["event"] == "check" and e["goal"] == goal["id"] and e["key"] == key]
 
     def decision(self, goal):
-        d = self.st["decisions"].get(goal["id"])
-        return d if d and d["goal_hash"] == digest(goal) else None
+        """(順番, 記録)。目標の書き方が変わっていたら、前の判断は引き継がない。"""
+        at, d = self.decisions.get(goal["id"], (-1, None))
+        return (at, d) if d and d["goal_hash"] == digest(goal) else (-1, None)
 
     def open_questions(self, gid):
-        return [q for q, e in self.questions.items() if e["goal"] == gid and q not in self.st["answers"]]
+        return [q for q, e in self.questions.items() if e["goal"] == gid and q not in self.answers]
 
     def status(self, goal):
         base = self._base(goal)
         return HELD if base == UNMET and self.open_questions(goal["id"]) else base
 
     def _base(self, goal):
-        d = self.decision(goal)
+        at, d = self.decision(goal)
+        accepted = d and d["event"] == "accept"
         asked = [i for i, e in self.events if e["event"] == "review" and e["goal"] == goal["id"]
                  and e["goal_hash"] == digest(goal)]
-        again = bool(asked) and (not d or asked[-1] >= d["at"])
+        again = bool(asked) and (not d or asked[-1] > at)
         if goal["decide"] == "human":
-            if d and d["ok"]:
+            if accepted:
                 return ACHIEVED
             return WAITING if again else UNMET
         results = self.results(goal)
@@ -442,9 +577,9 @@ class View:
             return UNMET
         if goal["decide"] == "auto":
             return ACHIEVED
-        if d and d["ok"]:  # 認めた後に一度でも不合格になったら、もう一度見てもらう
+        if accepted:  # 認めた後に一度でも不合格になったら、もう一度見てもらう
             broke = any(e["event"] == "check" and e["goal"] == goal["id"] and not e["ok"]
-                        for i, e in self.events if i >= d["at"])
+                        for i, e in self.events if i > at)
             return WAITING if broke else ACHIEVED
         return WAITING if not d or again else UNMET
 
@@ -462,9 +597,9 @@ class View:
                 out.append("    これなら達成: " + " / ".join(g["done"]))
                 out.append("    これは違う: " + " / ".join(g["not_done"]))
             out += ["    " + x for x in self._progress(g, s)]
-            d = self.decision(g)
-            if d and not d["ok"]:
-                out.append(f"    人間が未達に戻した理由（{d['time']}）: {d['reason']}")
+            _, d = self.decision(g)
+            if d and d["event"] == "reject":
+                out.append(f"    人間が未達に戻した理由（{when(d)}）: {d['reason']}")
                 if s == UNMET:
                     out.append(f"    → 直したら `{ME} review {g['id']} \"直した内容\"` で、もう一度確認を頼む")
             if s == WAITING:
@@ -473,7 +608,7 @@ class View:
                 out.append(f"    → 人間が確かめて `{ME} accept {g['id']}` か `{ME} reject {g['id']} \"理由\"`")
             for q, e in self.questions.items():
                 if e["goal"] == g["id"]:
-                    a = self.st["answers"].get(q)
+                    a = self.answers.get(q)
                     out.append(f"    質問 {q}: {e['text']}")
                     out.append(f"      回答: {a}" if a is not None else f"      未回答 → 人間が `{ME} answer {q} \"回答\"`")
         if done < len(goals):
@@ -486,7 +621,7 @@ class View:
         if not rs:
             return []
         shape = [(e["ok"], e["score"], e["answer"]) for e in rs]
-        moved = [rs[i]["time"] for i in range(1, len(rs)) if shape[i] != shape[i - 1]]
+        moved = [when(rs[i]) for i in range(1, len(rs)) if shape[i] != shape[i - 1]]
         line = f"検査: {result_text(rs[-1])}（{len(rs) - 1} 回検査"
         if moved:
             first = rs[0]["score"]
@@ -499,7 +634,8 @@ class View:
 
 
 def view(rail, st):
-    return View(st, rail.events())
+    events = rail.events()
+    return View(st, events, rail.signed(events))
 
 
 # ---- AI も使うコマンド ----
@@ -545,10 +681,11 @@ def cmd_ask(rail, a):
     rail.guard(st)
     view(rail, st).goal(a.goal)
     with rail.lock():
-        n = sum(e["event"] == "ask" for e in rail.events()) + 1
-        rail._append("ask", {"question": f"Q{n}", "goal": a.goal, "text": a.text})
+        mine = rail.writer()[:2]  # ほかの PC の質問と番号がぶつからないように
+        n = sum(e["event"] == "ask" for e in rail._known().get(rail.writer(), {}).values()) + 1
+        rail._append(rail.stamp("ask", {"question": f"Q{mine}-{n}", "goal": a.goal, "text": a.text}))
     can = view(rail, st).open_goals()
-    print(f"Q{n} を残しました。{a.goal} は人間が答えるまで保留です。")
+    print(f"Q{mine}-{n} を残しました。{a.goal} は人間が答えるまで保留です。")
     print(f"待たずに進められる目標: {'、'.join(can)}" if can else "ほかに進められる目標はありません。ここで止まってください。")
 
 
@@ -661,12 +798,12 @@ def cmd_approve(rail, a):
     need_human()
     goals = read_goals(rail)
     rail.ensure_key()
-    old = None
-    if rail.approved.exists():
-        try:
-            old = rail.state()
-        except Refuse as e:
-            print(f"{e}\n前の承認は使わず、すべて新しく承認します。")
+    events = rail.events()
+    signer, mine = rail.signer(events), rail.local_key()
+    if signer and signer != mine:
+        print(f"■ この研究の承認者（{fingerprint(signer)}）とは別の鍵です。続けると、この PC では承認者があなたの鍵に変わり、\n"
+              "  前の承認者が認めた達成と、質問への回答は引き継がれません。")
+    old = rail.state() if signer == mine and signer else None
     files = rail.scan()
     odd = [f"  {r}（{'リンク' if v == 'link' else '読めない'}）" for r, v in files.items() if v in ("link", "unreadable")]
     if odd:
@@ -680,7 +817,7 @@ def cmd_approve(rail, a):
     if rail.scan() != files:
         raise Refuse("検査の間に rail/ が変わりました。検査コードは rail/ に書き込まないようにしてください。")
     # 別の PC に写した研究もあるので、記録に残っている目標は「新しい目標」とみなさない
-    known = {x for e in rail.events() if e["event"] == "approve" for x in e["goals"]}
+    known = {x for e in events if e["event"] == "approve" for x in [g["id"] for g in e["goals"]]}
     early = [gid for gid, r in results.items() if r["ok"] and gid not in known]
     if early:
         raise Refuse(f"研究を始める前なのに検査に合格しています: {'、'.join(early)}。"
@@ -720,20 +857,17 @@ def cmd_approve(rail, a):
           "3. 評価用のデータと正解が rail/data/ にあるか\n"
           "4. 問いの研究なら、答えを出す条件（比べる対象、回数、データ量）が足りているか")
 
-    st = {"root": str(rail.root), "time": now(), "files": files, "goals": goals,
-          "decisions": old["decisions"] if old else {}, "answers": old["answers"] if old else {}}
-    rail.sign(st)
-    rail.record("approve", goals=[g["id"] for g in goals])
+    rail.sign("approve", files=files, goals=goals)
+    write_atomic(rail.home / "signer", mine.encode())
     for g in goals:
         if g["id"] in results:
             rail.record("check", goal=g["id"], key=check_key(g, files), **results[g["id"]])
-    if "rail/rail.py" in files:  # 本体が壊れて動かなくても restore できるようにする
-        shutil.copyfile(rail.blob(files["rail/rail.py"]), rail.home / "rail.py")
+    rail.problems(rail.state())
     print("承認しました。")
 
 
 def decide(rail, gid, ok, reason):
-    need_human()
+    rail.need_signer()
     st = rail.state()
     rail.guard(st)
     v = view(rail, st)
@@ -744,9 +878,7 @@ def decide(rail, gid, ok, reason):
     if ok and "check" in goal and not check_goals(rail, st, [goal])[gid]["ok"]:
         raise Refuse("今の検査に合格していないので、達成にできません。", 1)
     print(f"\n{gid} を{'達成にします' if ok else f'未達に戻します。理由: {reason}'}。")
-    st["decisions"][gid] = {"ok": ok, "reason": reason, "goal_hash": digest(goal), "time": now(), "at": len(rail.events())}
-    rail.sign(st)
-    rail.record("accept" if ok else "reject", goal=gid, reason=reason)
+    rail.sign("accept" if ok else "reject", goal=gid, goal_hash=digest(goal), reason=reason)
     print(f"[{view(rail, st).status(goal)}] {gid}")
 
 
@@ -759,16 +891,14 @@ def cmd_reject(rail, a):
 
 
 def cmd_answer(rail, a):
-    need_human()
+    rail.need_signer()
     st = rail.state()
     rail.guard(st)
     q = view(rail, st).questions.get(a.question)
     if not q:
         raise Refuse(f"質問 {a.question} はありません。")
     print(f"{a.question}（{q['goal']}）{clean(q['text'])}\n回答: {a.text}")
-    st["answers"][a.question] = a.text
-    rail.sign(st)
-    rail.record("answer", question=a.question, text=a.text)
+    rail.sign("answer", question=a.question, text=a.text)
     print("回答を残しました。")
 
 
@@ -784,8 +914,8 @@ def main():
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8", errors="replace")
     here = Path(__file__).resolve().parent
-    copy = here / "approved.json"  # ~/.rail の控えから動かしたとき
-    root = json.loads(copy.read_text("utf-8"))["root"] if copy.exists() else here.parent
+    copy = here / "root"  # ~/.rail の控えから動かしたとき
+    root = copy.read_text("utf-8") if copy.exists() else here.parent
     p = argparse.ArgumentParser(prog="rail", description="守るのは rail/ の中だけ。外は全部自由。")
     sub = p.add_subparsers(dest="name", required=True)
     commands = [

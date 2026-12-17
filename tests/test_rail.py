@@ -6,6 +6,7 @@
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,7 +24,7 @@ ENV = {**os.environ, "HOME": str(TMP / "home"), "USERPROFILE": str(TMP / "home")
 failures = 0
 
 
-def askpass(word):
+def askpass(word, env=ENV):
     if WIN:
         path = TMP / f"ask-{word}.cmd"
         path.write_text(f"@echo {word}\n")
@@ -31,7 +32,7 @@ def askpass(word):
         path = TMP / f"ask-{word}.sh"
         path.write_text(f"#!/bin/sh\necho {word}\n")
         path.chmod(0o700)
-    return {**ENV, "SSH_ASKPASS": str(path), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0"}
+    return {**env, "SSH_ASKPASS": str(path), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0"}
 
 
 HUMAN = """import importlib.util, sys
@@ -52,6 +53,8 @@ def ok(name, cond, out=""):
 
 
 class Project:
+    env = ENV
+
     def __init__(self, name, goals, files=()):
         self.root = TMP / name
         shutil.copytree(SRC, self.root / "rail", ignore=shutil.ignore_patterns("__pycache__", "log"))
@@ -68,13 +71,32 @@ class Project:
         return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
     def ai(self, *args):
-        return self._run([sys.executable, "rail/rail.py", *args], ENV)
+        return self._run([sys.executable, "rail/rail.py", *args], self.env)
 
     def human(self, *args, word=PASS):
-        return self._run([sys.executable, "-c", HUMAN, "rail/rail.py", *args], askpass(word))
+        return self._run([sys.executable, "-c", HUMAN, "rail/rail.py", *args], askpass(word, self.env))
+
+    def git(self, *args):
+        c, o = self._run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], self.env)
+        if c:
+            raise RuntimeError(f"git {args}: {o}")
+        return o
+
+    def save(self, text):
+        self.git("add", "-A")
+        self.git("commit", "-qm", text)
+
+    def clone(self, name, home):
+        """別の PC の代わり。作業フォルダもホームも別にする。"""
+        q = Project.__new__(Project)
+        q.root = TMP / name
+        (TMP / home).mkdir(exist_ok=True)
+        q.env = {**ENV, "HOME": str(TMP / home), "USERPROFILE": str(TMP / home)}
+        self._run(["git", "clone", "-q", str(TMP / "hub.git"), str(q.root)], self.env)
+        return q
 
     def home(self):
-        return next(p for p in (TMP / "home/.rail").glob(f"{self.root.name}-*") if p.is_dir())
+        return next(p for p in (Path(self.env["HOME"]) / ".rail").glob(f"{self.root.name}-*") if p.is_dir())
 
 
 def goal(gid, text, decide="auto", check=None):
@@ -145,7 +167,7 @@ def accident():
     r = subprocess.run([sys.executable, str(p.home() / "rail.py"), "restore"], env=ENV, capture_output=True)
     ok("rail/ を丸ごと消しても、控えの本体から戻せる", r.returncode == 0 and p.ai("status")[0] == 0, r.stdout.decode("utf-8", "replace"))
 
-    log = p.root / "rail/log/events.jsonl"
+    log = next(p.root.glob("rail/log/*.jsonl"))
     good = log.read_bytes()
     log.write_bytes(good.replace(b'"ok": false', b'"ok": true'))
     c, o = p.ai("status")
@@ -206,8 +228,8 @@ def questions_and_loop():
     p = Project("loop", goal("G1", "一つ目", check="python rail/checks/a.py") + goal("G2", "二つ目", check="python rail/checks/b.py"),
                 {"rail/checks/a.py": MEASURE % "a", "rail/checks/b.py": MEASURE % "b"})
     p.human("approve")
-    c, o = p.ai("ask", "G1", "どちらの意味か")
-    ok("質問した目標だけ保留になり、ほかを進める", "待たずに進められる目標: G2" in o and "[保留] G1" in p.ai("status")[1], o)
+    c, o0 = p.ai("ask", "G1", "どちらの意味か")
+    ok("質問した目標だけ保留になり、ほかを進める", "待たずに進められる目標: G2" in o0 and "[保留] G1" in p.ai("status")[1], o0)
 
     p.write("ai.py", '''import pathlib, sys
 text = sys.argv[1] if len(sys.argv) > 1 else sys.stdin.buffer.read().decode()
@@ -225,7 +247,7 @@ if n == 2:
     ok("毎回いまの状態を渡す", "[未達] G2" in seen[0] and "[保留] G1" in seen[0], seen[0])
     ok("rail/ が壊れたら、直し方を次の回に渡す", "restore" in seen[1] and "変わった" in seen[1], seen[1])
     ok("進められる目標がなくなれば、回数が残っていても止まる", len(seen) == 2 and "進められる目標がないので終わりました" in o, o)
-    c, o = p.human("answer", "Q1", "前者の意味")
+    c, o = p.human("answer", re.search(r"Q\w+-1", o0)[0], "前者の意味")
     c2, o2 = p.ai("status")
     ok("答えると保留が解け、答えが出続ける", "[未達] G1" in o2 and "前者の意味" in o2, o + o2)
     (p.root / "seen.txt").unlink()
@@ -276,6 +298,98 @@ print("answer=" + ("はい" if sum(d["long"]) > sum(d["short"]) else "いいえ"
     ok("「違った」でも、条件を満たせば達成", c == 0 and "答え いいえ" in o, o)
 
 
+def sharing():
+    print("\n進捗の共有")
+    a = Project("share", goal("G1", "一つ目", "auto+human", "python rail/checks/a.py") + goal("G2", "二つ目", check="python rail/checks/b.py"),
+                {"rail/checks/a.py": MEASURE % "a", "rail/checks/b.py": MEASURE % "b"})
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(TMP / "hub.git")], check=True)
+    a.git("init", "-q", "-b", "main")
+    a.git("config", "core.autocrlf", "true")
+    a.human("approve")
+    a.write("lab/a.py", "print(3)\n")
+    a.ai("check")
+    a.human("accept", "G1")
+    a.ai("ask", "G2", "どちらの意味か")
+    a.save("a")
+    a.git("remote", "add", "origin", str(TMP / "hub.git"))
+    a.git("push", "-q", "-u", "origin", "main")
+    ok("秘密鍵は共有されず、記録にユーザーのフォルダも出ない", not any(
+        b"PRIVATE KEY" in f.read_bytes() or str(TMP).encode() in f.read_bytes() for f in (a.root / "rail").rglob("*") if f.is_file()))
+
+    b = a.clone("other", "home-b")
+    c, o = b.ai("status")
+    ok("clone した人が、承認し直さずに同じ進捗を見られる", c == 0 and "[達成] G1" in o and "[保留] G2" in o and "どちらの意味か" in o, o)
+    c, o = b.human("accept", "G1")
+    ok("承認者の鍵がなければ、人間の操作はできない", c == 2 and "承認者の鍵がありません" in o, o)
+    (b.root / "rail/goals.toml").unlink()
+    c, o = b.ai("restore")
+    ok("clone した側でも、壊れたら戻せる", c == 0 and b.ai("status")[0] == 0, o)
+
+    q = re.search(r"Q\w+-1", a.ai("status")[1])[0]
+    a.human("answer", q, "前者の意味")
+    a.save("a2")
+    b.ai("ask", "G1", "b からの質問")
+    b.write("lab/b.py", "print(1)\n")
+    b.ai("check")
+    b.save("b")
+    a.git("push", "-q")
+    b.git("pull", "-q", "--no-rebase", "--no-edit")
+    c, o = b.ai("status")
+    ok("同時に進めても git で衝突せず、両方の記録が合わさる", c == 0 and "前者の意味" in o and "b からの質問" in o and "[未達] G2" in o
+       and "書き直しました" not in o, o)
+    b.git("push", "-q")
+    a.git("pull", "-q")
+    texts = [re.sub(r"（\d+ 回検査.*", "", x.ai("status")[1]) for x in (a, b)]
+    ok("2台とも同じ状態になる", texts[0] == texts[1], "\n---\n".join(texts))
+
+    a.git("switch", "-qc", "old", "HEAD~2")
+    c, o = a.ai("status")
+    ok("古い版に切り替えても記録は減らない", "前者の意味" in o and "b からの質問" in o, o)
+    a.save("old")
+    a.ai("ask", "G2", "枝での質問")
+    a.save("old2")
+    a.git("switch", "-q", "main")
+    a.ai("ask", "G2", "本線での質問")
+    a.save("main2")
+    a.git("merge", "-q", "--no-edit", "old")
+    c, o = a.ai("status")
+    ok("枝を分けて両方で進めても、衝突も重複もなくまとまる", c == 0 and o.count("枝での質問") == 1 and o.count("本線での質問") == 1, o)
+    a.save("merged") if a.git("status", "--porcelain") else None
+    a.git("push", "-q")
+
+    g = (b.root / "rail/goals.toml").read_text("utf-8")
+    b.write("rail/goals.toml", g.replace("二つ目", "簡単なもの"))
+    c, o = b.human("approve")
+    ok("別の鍵で承認しようとすると、承認者が変わると知らせる", c == 0 and "とは別の鍵" in o, o)
+    b.save("takeover")
+    b.git("pull", "-q", "--no-rebase", "--no-edit")
+    b.git("push", "-q")
+    a.git("pull", "-q")
+    c, o = a.ai("status")
+    ok("元の PC は、知らない鍵の承認に従わない", c == 3 and "承認者ではないので無視" in o and "二つ目" in o and "変わった: rail/goals.toml" in o, o)
+
+
+def second_pc():
+    a = Project("mine", goal("G1", "一つ目", "human"))
+    shutil.rmtree(TMP / "hub.git", ignore_errors=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(TMP / "hub.git")], check=True)
+    a.git("init", "-q", "-b", "main")
+    a.human("approve")
+    a.save("a")
+    a.git("remote", "add", "origin", str(TMP / "hub.git"))
+    a.git("push", "-q", "-u", "origin", "main")
+    b = a.clone("mine-b", "home-d")
+    (TMP / "home-d/.rail").mkdir(parents=True)
+    for f in ("key", "key.pub"):
+        shutil.copyfile(TMP / "home/.rail" / f, TMP / "home-d/.rail" / f)  # 権限は引き継がれない
+    c, o = b.human("accept", "G1")
+    ok("自分の鍵を移せば、別の PC でも操作できる", c == 0 and "[達成] G1" in o, o)
+    b.save("b")
+    b.git("push", "-q")
+    a.git("pull", "-q")
+    ok("別の PC で認めた達成が、元の PC にも届く", "[達成] G1" in a.ai("status")[1], a.ai("status")[1])
+
+
 def environment():
     print("\n環境")
     p = Project("env", goal("G1", "動く", check="python rail/checks/a.py"), {"rail/checks/a.py": MEASURE % "a", "rail/data/b.bin": "\0\n"})
@@ -289,7 +403,7 @@ def environment():
     ok("Python の一時ファイルを数えない", p.ai("status")[0] == 0)
     with ThreadPoolExecutor(8) as ex:
         outs = list(ex.map(lambda i: p.ai(*(["ask", "G1", f"質問{i}"] if i % 2 else ["check"])), range(16)))
-    ev = [json.loads(x) for x in (p.root / "rail/log/events.jsonl").read_text("utf-8").splitlines()]
+    ev = [json.loads(x) for x in next(p.root.glob("rail/log/*.jsonl")).read_text("utf-8").splitlines()]
     qs = [e["question"] for e in ev if e["event"] == "ask"]
     ok("8 本同時に使っても記録が混ざらない", len(qs) == len(set(qs)) == 8 and sum(e["event"] == "check" for e in ev) == 9
        and not any("Traceback" in o or "控えと違った" in o for _, o in outs), outs)
@@ -347,7 +461,7 @@ if __name__ == "__main__":
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8")
     try:
-        for part in (accident, human_review, questions_and_loop, setup_rules, question_research, environment):
+        for part in (accident, human_review, questions_and_loop, setup_rules, question_research, sharing, second_pc, environment):
             part()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)

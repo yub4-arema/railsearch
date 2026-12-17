@@ -632,6 +632,9 @@ class UI:
                     Item("check", "今すぐ検査する", lambda: self.run("検査", core.cmd_check), ["すべての検査コードを動かして、結果を残します。"]),
                     Item("edit", "目標を足す・直す", self.goals, ["変えた後は、もう一度承認が要ります。"]),
                 ]
+            if draft:
+                more.append(Item("plan", "計画を全部見る（目標・合格の数字・検査コード・データ）", self.plan,
+                                 ["rail/ の中身を、読むだけで開きます。承認の前でも後でも使えます。"]))
             more += [Item("help", "キーの説明", self.help), Item("quit", "終了", lambda: QUIT)]
             more[0].head = "操作"
             if self.notice:
@@ -695,6 +698,60 @@ class UI:
         item = self.menu("changed", build)
         if item and item.act:
             item.act()
+
+    # ---- 計画を読む（読むだけ） ----
+
+    def plan(self):
+        def build():
+            _, _, _, draft, _ = self.load()
+            items = [Item("pg" + g["id"], f"{g['id']} {g['goal']}", lambda g=g: self.plan_goal(g), [g["goal"]]) for g in draft]
+            if items:
+                items[0].head = "目標（合格の数字は「これなら達成」にあります）"
+            root = self.rail.root / "rail"
+            files = sorted(f for f in root.rglob("*") if f.is_file() and f.name != ".gitkeep"
+                           and "__pycache__" not in f.parts and f.relative_to(root).parts[0] in ("checks", "data", "docs"))
+            for i, f in enumerate(files):
+                rel = f.relative_to(self.rail.root).as_posix()
+                it = Item("pf" + rel, f"{rel}（{f.stat().st_size:,} バイト）", lambda f=f: self.plan_file(f), [rel])
+                if i == 0:
+                    it.head = "検査コードとデータ"
+                items.append(it)
+            items.append(Item("back", "戻る", None, ["" ], head="操作"))
+            return "計画を全部見る", items
+
+        while True:
+            item = self.menu("plan", build)
+            if item is None or item.act is None:
+                return
+            item.act()
+
+    def plan_goal(self, g):
+        out = [(g["goal"], "bold"), f"決め方: {core.DECIDE[g['decide']]}", "", ("これなら達成（合格の数字はここ）", "cyan")]
+        out += [f"  - {x}" for x in g["done"]] + ["", ("これは違う", "cyan")] + [f"  - {x}" for x in g["not_done"]]
+        cmd = g.get("check")
+        out += ["", ("検査コード", "cyan"), f"  {cmd}" if cmd else "  なし（人間だけが決める）"]
+        for part in (cmd or "").split():
+            f = self.rail.root / part
+            if part.startswith("rail/") and f.is_file():
+                out += ["", (f"--- {part} ---", "cyan")] + self.file_lines(f)
+        self.page(f"{g['id']} 全文", out)
+
+    def plan_file(self, f):
+        self.page(f.relative_to(self.rail.root).as_posix(), self.file_lines(f))
+
+    @staticmethod
+    def file_lines(f, limit=60):
+        try:
+            raw = f.read_bytes()[:400_000]
+        except OSError as e:
+            return [f"読めません: {e}"]
+        if b"\0" in raw:
+            return ["（文章ではないので、中身は出せません）"]
+        lines = raw.decode("utf-8", "replace").splitlines()
+        if f.suffix in (".jsonl", ".csv", ".tsv") or len(lines) > 400:
+            n = len(lines) if len(raw) < 400_000 else f"{len(lines)} 以上"
+            return [(f"全 {n} 行のうち、最初の {limit} 行を出します。", "yellow")] + lines[:limit]
+        return lines
 
     # ---- 目標を書く ----
 

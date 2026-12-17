@@ -252,6 +252,17 @@ def whole_research():
     said = (p.root / "said.txt").read_text("utf-8")
     ok("準備の頼み方と、自分の指示が AI に届く", "言い換えないで" in said and "人間からの指示: 短めに" in said, said)
 
+    s.go("計画を全部見る")
+    s.wait("検査コードとデータ")
+    ok("計画の画面に、目標と検査コードのファイルが並ぶ", "rail/checks/g1.py" in s.text(), s.text())
+    s.go("G1 声で相槌を打つ")
+    s.wait("これなら達成")
+    ok("目標の全文に、検査コードの中身まで出る", "検査コード" in s.text(), s.text())
+    s.press(ESC)
+    s.wait("検査コードとデータ")
+    s.press(ESC)
+    s.wait("準備中")
+
     s.go("中身を見て承認する")
     s.wait("AI に教えないパスフレーズ")
     s.wait("passphrase")

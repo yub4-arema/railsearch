@@ -447,8 +447,8 @@ def violation_text(bad):
     if any(what == "読めない" for what, _ in bad):
         lines.append("→ 読めないものは、無事かどうかを確かめられていません。開いているプログラムを閉じるか、権限を直してください。")
     if any(what != "読めない" for what, _ in bad):
-        lines.append(f"→ 必要のない変更なら `{ME} restore` で戻せます（今の中身は退避します）。同じ変更を繰り返さないでください。")
-        lines.append(f"→ 必要な変更なら、理由を伝えて人間に `{ME} approve` を頼んでください。")
+        lines.append(f"→ 人間が同意した変更なら、何を変えたかを伝えて、人間に `{ME} approve` を頼んでください。")
+        lines.append(f"→ 同意のない変更なら `{ME} restore` で戻してください（今の中身は退避します）。同じ変更を繰り返さないでください。")
     return "\n".join(lines)
 
 
@@ -736,7 +736,7 @@ def cmd_restore(rail, a):
     print(f"rail/ への変更を {len(bad) - len(failed)} 件、承認した姿に戻しました。")
     if aside.exists():
         print(f"戻す前の中身: {aside}")
-    print(f"rail/ は人間の承認なしには変えられません。変更が必要なら、理由を伝えて `{ME} approve` を頼んでください。")
+    print(f"rail/ を変えるときは、先に人間に聞いて同意を得てから書き換え、`{ME} approve` を頼んでください。")
     if failed:
         raise Refuse("戻せなかったもの:\n" + "\n".join(f"  {r}（{why}）" for r, why in failed), 3)
 

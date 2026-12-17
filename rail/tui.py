@@ -528,6 +528,13 @@ class UI:
         return st, view, bad, draft, why
 
     @staticmethod
+    def goal_changes(old, new):
+        """承認した目標と今の目標の違いを、目標ごとに短く言う。"""
+        before, after = {g["id"]: g for g in old}, {g.get("id"): g for g in new}
+        return ([f"{i} を足した" for i in after if i not in before] + [f"{i} を直した" for i in after if i in before and after[i] != before[i]]
+                + [f"{i} を消した" for i in before if i not in after])
+
+    @staticmethod
     def without_hint(goal):
         """ひな形の「（ここに…）」は、書かれていないものとして扱う。"""
         def keep(x):
@@ -577,19 +584,25 @@ class UI:
                 todo.append(Item("broken", "目標のファイルを読めない", self.prepare_ai, [(why, "red"), "", "Enter で、AI に直してもらえます。"], "red"))
             if st is None:
                 names = [f"  {g['id']} {g['goal']}" for g in draft]
+                checks = [f for f in (self.rail.root / "rail/checks").rglob("*")
+                          if f.is_file() and f.name != ".gitkeep" and "__pycache__" not in f.parts]
+                ai = ["ふだんは、使っている AI に「rail/RULES.md を読んで準備して」と頼めば、AI が目標と検査コードを書き、",
+                      "例や決め方をあなたに確かめます。", "ここから AI を開くこともできます。閉じると、ここへ戻ります。"]
+                if draft:
+                    todo.append(Item("approve", f"中身を見て承認する（目標 {len(draft)} 個、検査コード {len(checks)} 個）", self.approve,
+                                     ["AI が書いた目標と検査コードを見て、鍵のパスフレーズで署名します。", "承認した後は、あなたの署名なしには変えられません。",
+                                      "初めてなら、先に鍵を作ります。AI に教えないパスフレーズを決めてください。", ""] + names))
                 todo += [
-                    Item("goals", f"1. 目標を書く（今 {len(draft)} 個）", self.goals,
+                    Item("prepare", "AI と目標や検査コードを詰める" if draft else "AI に目標と検査コードを作ってもらう", self.prepare_ai, ai),
+                    Item("goals", f"自分で目標を書く・直す（今 {len(draft)} 個）" if draft else "自分で目標を書く", self.goals,
                          ["研究の目標を、自分の言葉で書きます。", "「これなら達成」「これは違う」の例は、空けておけば AI が案を出します。", ""] + names),
-                    Item("prepare", "2. AI に検査コードを書いてもらう", self.prepare_ai,
-                         ["目標に届いたかを確かめるコードを、AI が rail/checks/ に書きます。", "AI との会話が開きます。終わったら AI を閉じると、ここへ戻ります。"]),
-                    Item("approve", "3. 中身を見て承認する", self.approve,
-                         ["目標と検査コードを見て、鍵のパスフレーズで署名します。", "承認した後は、あなたの署名なしには変えられません。",
-                          "初めてなら、先に鍵を作ります。AI に教えないパスフレーズを決めてください。"]),
                 ]
             else:
                 if bad:
-                    todo.append(Item("changed", f"rail/ が承認した姿と違う（{len(bad)} 件）", self.changed,
-                                     ["見て承認するか、元に戻すまで、検査も記録も止まっています。", ""] + [f"  {w}: {r}" for w, r in bad], "red"))
+                    what = self.goal_changes(st["goals"], draft) or [r for _, r in bad[:3]] + (["ほか"] if len(bad) > 3 else [])
+                    todo.append(Item("changed", f"rail/ の変更を見て承認する（{'、'.join(what)}）", self.changed,
+                                     ["rail/ が承認した姿から変わりました。見て承認するか、元に戻すまで、検査も記録も止まっています。", ""]
+                                     + [f"  {w}: {r}" for w, r in bad], "yellow"))
                 for q, e in v.questions.items():
                     if q not in v.answers:
                         todo.append(Item(q, f"質問に答える（{e['goal']}）: {e['text']}", lambda q=q: self.answer(q),
@@ -668,9 +681,10 @@ class UI:
         def build():
             _, _, bad, _, _ = self.load()
             info = [f"{w}: {r}" for w, r in bad] or ["もう違いはありません。"]
-            return "rail/ が承認した姿と違う", [
-                Item("see", "違いを見て、必要なら承認する", self.approve, info),
-                Item("restore", "承認した姿に戻す", lambda: self.run("元に戻す", core.cmd_restore), info + ["", "今の中身は消さずに、~/.rail/ へ退避します。"]),
+            return "rail/ の変更", [
+                Item("see", "違いを見て、よければ承認する", self.approve, info),
+                Item("restore", "承認した姿に戻す", lambda: self.run("元に戻す", core.cmd_restore),
+                     info + ["", "あなたが同意していない変更なら、こちらを選びます。", "今の中身は消さずに、~/.rail/ へ退避します。"]),
                 Item("back", "あとで決める", None, info)]
 
         item = self.menu("changed", build)
@@ -803,7 +817,8 @@ class UI:
     def prepare_ai(self):
         text = self.write("AI への指示（準備）", "伝えたいことがあれば書きます。なければ、そのまま Enter を押してください。", empty=True)
         if text is not None:
-            self.talk("rail/RULES.md を読んで「準備」をしてください。rail/goals.toml の goal は私の言葉なので、言い換えないでください。"
+            self.talk("rail/RULES.md を読んで「準備」をしてください。目標がまだなければ、私に聞いて rail/goals.toml に書いてください。"
+                      "書かれている goal は私の言葉なので、言い換えないでください。"
                       "例や検査コードの案ができたら、私に確かめてください。承認は、この会話を閉じた後に私がします。", text, "AI への指示（準備）")
 
     def ask_ai(self, gid=None):

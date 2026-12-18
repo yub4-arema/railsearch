@@ -19,7 +19,29 @@ import unicodedata
 
 core = None  # rail.py の中身
 QUIT = "quit"
-STYLES = {"bold": "1", "dim": "2", "rev": "7", "red": "31", "green": "32", "yellow": "33", "magenta": "35", "cyan": "36"}
+STYLES = {
+    "bold": "1",
+    "dim": "38;5;244",
+    "rev": "48;5;237;1",
+    "red": "38;5;210",
+    "green": "38;5;114",
+    "yellow": "38;5;222",
+    "magenta": "38;5;212",
+    "cyan": "38;5;117",
+    "accent": "38;5;111",
+    "muted": "38;5;242",
+    "border": "38;5;239",
+    "bar": "48;5;235;38;5;252",
+    "bar_brand": "48;5;235;38;5;111;1",
+    "key": "48;5;238;38;5;254;1",
+    "btn": "48;5;237;38;5;252",
+    "btn_sel": "48;5;111;38;5;16;1",
+    "code": "38;5;250",
+    "badge_ok": "48;5;22;38;5;157;1",
+    "badge_wait": "48;5;89;38;5;225;1",
+    "badge_held": "48;5;94;38;5;229;1",
+    "badge_unmet": "48;5;238;38;5;250",
+}
 PRESETS = {  # 対話は最後に、自走は標準入力で、AI への言葉を渡す
     "claude": ("claude", "claude -p --permission-mode auto"),
     "codex": ("codex --add-dir {home}", "codex exec --sandbox workspace-write --add-dir {home} -"),
@@ -57,8 +79,26 @@ def wrap(text, cols):
     return out + [line]
 
 
+def pad(text, cols):
+    t = fit(text, cols)
+    return t + " " * max(0, cols - width(t))
+
+
 def paint(text, style):
-    codes = [STYLES[s] for s in style.split() if s in ("bold", "dim", "rev") or not os.environ.get("NO_COLOR")]
+    if not style:
+        return text
+    no_color = bool(os.environ.get("NO_COLOR"))
+    codes = []
+    for s in style.split():
+        if no_color:
+            if s == "bold":
+                codes.append("1")
+            elif s in ("dim", "muted", "border"):
+                codes.append("2")
+            elif s in ("rev", "btn_sel"):
+                codes.append("7")
+        elif s in STYLES:
+            codes.append(STYLES[s])
     return f"\x1b[{';'.join(codes)}m{text}\x1b[0m" if codes else text
 
 
@@ -249,10 +289,23 @@ class UI:
         return s.lines, s.columns
 
     def frame(self, title, keys):
-        """上の見出しと、下のキー案内。"""
+        """上の見出しバーと、下のキー案内バー。"""
         rows, cols = self.size()
-        return [(0, 0, paint(" " + fit(title, cols - 2), "bold cyan")), (1, 0, paint("-" * (cols - 1), "dim")),
-                (rows - 1, 0, paint(" " + fit(keys, cols - 2), "dim"))]
+        head = paint(pad(" ◆ " + title, cols), "bar_brand")
+        rule = paint("─" * cols, "border")
+        if isinstance(keys, (list, tuple)):
+            used, foot = 1, paint(" ", "bar")
+            for k, desc in keys:
+                chip, label = f" {k} ", f" {desc}  "
+                need = width(chip) + width(label)
+                if used + need > cols:
+                    break
+                foot += paint(chip, "key") + paint(label, "bar")
+                used += need
+            foot += paint(" " * max(0, cols - used), "bar")
+        else:
+            foot = paint(pad(" " + keys, cols), "bar")
+        return [(0, 0, head), (1, 0, rule), (rows - 1, 0, foot)]
 
     def lines(self, text, cols):
         out = []
@@ -275,30 +328,42 @@ class UI:
                 scroll, shown = 0, keys[pos]
             rows, cols = self.size()
             home = name == "home"
-            parts = self.frame(title, "↑↓ 選ぶ   Enter/→ 開く   " + ("" if home else "Esc/← 戻る   ")
-                               + "PgUp/PgDn 説明を送る   ? キーの説明   q " + ("終了" if home else "戻る"))
+            hints = [("↑↓", "選ぶ"), ("Enter/→", "開く")]
+            if not home:
+                hints.append(("Esc/←", "戻る"))
+            hints += [("PgUp/PgDn", "説明を送る"), ("?", "説明"), ("q", "終了" if home else "戻る")]
+            parts = self.frame(title, hints)
             table, here = [], 0
             for i, item in enumerate(items):
                 if item.head:
-                    table += [("", "")] * bool(table) + [(" " + item.head, "bold")]
+                    table += [("", "")] * bool(table) + [(" ▸ " + item.head, "bold accent")]
                 if i == pos:
                     here = len(table)
-                table.append(((" > " if i == pos else "   ") + core.clean(item.label), item.style + (" rev" if i == pos else "")))
+                table.append(((" > " if i == pos else "   ") + core.clean(item.label), (item.style + " rev").strip() if i == pos else item.style))
             body = rows - 4
-            wide = cols >= 100
-            left = min(cols // 2, 60) if wide else cols - 1
+            wide = cols >= 96
+            left = min(max(cols * 2 // 5, 36), 58) if wide else cols
             high = body if wide else min(len(table), max(body // 2, body - 8))
             top = max(0, min(here - high // 2, len(table) - high))
             for r, (text, style) in enumerate(table[top:top + high]):
-                parts.append((2 + r, 0, paint(fit(text, left), style)))
-            y, x = (2, left + 2) if wide else (2 + high + 1, 2)
+                shown_text = pad(text, left) if "rev" in style.split() else fit(text, left)
+                parts.append((2 + r, 0, paint(shown_text, style)))
+            if wide:
+                for r in range(max(rows - 3, 0)):
+                    parts.append((2 + r, left, paint("│", "border")))
+                y, x = 2, left + 2
+            else:
+                if 2 + high < rows - 1:
+                    parts.append((2 + high, 0, paint("─" * cols, "border")))
+                y, x = 2 + high + 1, 1
             room = rows - 2 - y
-            detail = self.lines(items[pos].detail, cols - x - 1)
+            detail = self.lines(items[pos].detail, max(cols - x - 1, 1))
             scroll = max(0, min(scroll, len(detail) - room))
             for r, (text, style) in enumerate(detail[scroll:scroll + max(room, 0)]):
                 parts.append((y + r, x, paint(text, style)))
             if len(detail) > room > 0:
-                parts.append((rows - 2, x, paint(f"({min(scroll + room, len(detail))}/{len(detail)} 行)", "dim")))
+                info = f" {scroll + 1}–{min(scroll + room, len(detail))} / {len(detail)} 行（PgUp/PgDn）"
+                parts.append((rows - 2, x, paint(fit(info, max(cols - x - 1, 1)), "muted")))
             self.term.draw(self.blank(parts, rows))
 
             key = self.term.key(2)
@@ -335,11 +400,13 @@ class UI:
             room = max(rows - 5, 1)
             last = max(0, len(lines) - room)
             scroll = max(0, min(scroll, last))
-            parts = self.frame(title, "↑↓ PgUp/PgDn 送る   " + ("←→ 選ぶ   Enter 決める   Esc やめる" if len(buttons) > 1 else "Enter/Esc 戻る"))
+            hints = [("↑↓/PgUp/PgDn", "送る")] + ([("←→", "選ぶ"), ("Enter", "決める"), ("Esc", "やめる")] if len(buttons) > 1 else [("Enter/Esc", "戻る")])
+            parts = self.frame(title, hints)
             parts += [(2 + r, 1, paint(x, s)) for r, (x, s) in enumerate(lines[scroll:scroll + room])]
-            bar = "  ".join(paint(f"[ {b} ]", "rev bold" if i == pick else "") for i, b in enumerate(buttons))
-            left = f"   あと {last - scroll} 行" if scroll < last else ""
-            parts.append((rows - 2, 1, bar + paint(left, "yellow")))
+            bar = "  ".join(paint(f"[ {b} ]", "btn_sel" if i == pick else "btn") for i, b in enumerate(buttons))
+            pos_info = f"   {scroll + 1}–{min(scroll + room, len(lines))} / {len(lines)} 行" if len(lines) > room else ""
+            left = f"（あと {last - scroll} 行）" if scroll < last else ""
+            parts.append((rows - 2, 1, bar + paint(pos_info + left, "muted")))
             self.term.draw(self.blank(parts, rows))
             key = self.term.key(2)
             if key in ("up", "down"):
@@ -376,24 +443,37 @@ class UI:
         pos, warn = len(chars), ""
         while True:
             rows, cols = self.size()
-            parts = self.frame(title, "Enter 決める   Esc やめる   ←→ 動く   Home/End 端へ   Ctrl+U 全部消す")
+            parts = self.frame(title, [("Enter", "決める"), ("Esc", "やめる"), ("←→", "動く"), ("Ctrl+U", "全消去")])
             top = 2
-            for x, style in self.lines([hint], cols - 3):
+            for x, style in self.lines([hint], max(cols - 3, 1)):
                 parts.append((top, 1, paint(x, "dim")))
                 top += 1
             top += 1
+            box = cols >= 24
+            inner = max(cols - (7 if box else 5), 1)
             grid, spot = [""], (0, 0)
             for i, c in enumerate(chars + [" "]):
-                if width(grid[-1] + c) > cols - 5:
+                if width(grid[-1] + c) > inner:
                     grid.append("")
                 if i == pos:
                     spot = (len(grid) - 1, width(grid[-1]))
                 grid[-1] += c
-            room = max(rows - top - 2, 1)
+            room = max(rows - top - (4 if box else 2), 1)
             skip = max(0, spot[0] - room + 1)
-            parts += [(top + r, 1, paint("> " if r + skip == 0 else "  ", "cyan") + x) for r, x in enumerate(grid[skip:skip + room])]
+            if box:
+                w = cols - 2
+                parts.append((top, 1, paint("╭" + "─" * (w - 2) + "╮", "accent")))
+                for r, x in enumerate(grid[skip:skip + room]):
+                    prefix = paint("> " if r + skip == 0 else "  ", "accent bold")
+                    fill = " " * max(0, w - 4 - 2 - width(x))
+                    parts.append((top + 1 + r, 1, paint("│ ", "accent") + prefix + x + fill + paint(" │", "accent")))
+                parts.append((top + 1 + min(len(grid) - skip, room), 1, paint("╰" + "─" * (w - 2) + "╯", "accent")))
+                cur = (top + 1 + spot[0] - skip, 5 + spot[1])
+            else:
+                parts += [(top + r, 1, paint("> " if r + skip == 0 else "  ", "cyan") + x) for r, x in enumerate(grid[skip:skip + room])]
+                cur = (top + spot[0] - skip, 3 + spot[1])
             parts.append((rows - 2, 1, paint(warn, "yellow")))
-            self.term.draw(self.blank(parts, rows), (top + spot[0] - skip, 3 + spot[1]))
+            self.term.draw(self.blank(parts, rows), cur)
             key = self.term.key(2)
             if key is None:
                 continue
@@ -546,23 +626,30 @@ class UI:
         return {k: [x for x in v if keep(x)] if isinstance(v, list) else v for k, v in goal.items() if isinstance(v, list) or keep(v)}
 
     def about(self, v, g):
-        """目標の説明。"""
+        """目標の説明（1週間ぶりに見ても判断できるよう、推移と採点基準まで一望できる）。"""
         s = v.status(g)
-        out = [(g["goal"], "bold"), f"[{s}]  決め方: {core.DECIDE[g['decide']]}", "", ("これなら達成", "cyan")]
-        out += [f"  - {x}" for x in g["done"]] + [("これは違う", "cyan")] + [f"  - {x}" for x in g["not_done"]] + [""]
+        badge = {core.ACHIEVED: ("●", "green"), core.WAITING: ("◉", "magenta"), core.HELD: ("◐", "yellow"), core.UNMET: ("○", "dim")}
+        icon, col = badge[s]
+        out = [
+            (g["goal"], "bold"),
+            (f"{icon} [{s}]  決め方: {core.DECIDE[g['decide']]}", f"{col} bold"),
+            "",
+            ("▎ これなら達成", "cyan bold"),
+        ]
+        out += [f"  • {x}" for x in g["done"]] + ["", ("▎ これは違う", "cyan bold")] + [f"  • {x}" for x in g["not_done"]] + [""]
         out += [(x, self.tint(x)) for x in v._progress(g, s)]
         for e in v.rejects:
             if e["goal"] == g["id"] and s != core.ACHIEVED:
-                out.append((f"あなたが戻した理由（{core.when(e)}）: {e['reason']}", "yellow"))
+                out.append((f"⚠ あなたが戻した理由（{core.when(e)}）: {e['reason']}", "yellow"))
         for _, e in v.events:
             if e["event"] == "review" and e["goal"] == g["id"] and s != core.ACHIEVED:
-                out.append((f"AI からの確認の依頼（{core.when(e)}）: {e['text']}", "magenta"))
+                out.append((f"◉ AI からの確認の依頼（{core.when(e)}）: {e['text']}", "magenta"))
         for q, e in v.questions.items():
             if e["goal"] == g["id"]:
-                out += [(f"質問: {e['text']}", "yellow"), f"  回答: {v.answers.get(q, '（まだ）')}"]
+                out += [(f"◐ 質問: {e['text']}", "yellow"), f"  回答: {v.answers.get(q, '（まだ）')}"]
         checks = [e for _, e in v.events if e["event"] == "check" and e["goal"] == g["id"]][-10:]
         if checks:
-            out += ["", ("検査の記録（新しい順）", "cyan")]
+            out += ["", ("▎ 検査の記録（新しい順）", "cyan bold")]
             nums = []
             for e in checks:
                 try:
@@ -572,8 +659,25 @@ class UI:
             real = [n for n in nums if n is not None and abs(n) != float("inf") and n == n]
             low, high = (min(real + [0]), max(real + [0])) if real else (0, 0)
             for e, n in list(zip(checks, nums))[::-1]:
-                bar = "#" * round(10 * (n - low) / (high - low)) if n in real and high > low else ""
-                out.append((f"  {core.when(e)[5:]}  " + (f"{bar:10}  " if high > low else "") + core.result_text(e), "green" if e["ok"] else ""))
+                if n in real and high > low:
+                    fill = round(10 * (n - low) / (high - low))
+                    bar = "█" * fill + "░" * (10 - fill) + "  "
+                else:
+                    bar = " " * 12 if high > low else ""
+                mark = "✓" if e["ok"] else "✗"
+                out.append((f"  {mark} {core.when(e)[5:]}  {bar}{core.result_text(e)}", "green" if e["ok"] else "dim"))
+        cmd = g.get("check")
+        if cmd:
+            out += ["", ("▎ 採点基準（検査コード）", "cyan bold"), (f"  $ {cmd}", "muted")]
+            for part in cmd.split():
+                f = self.rail.root / part
+                if part.startswith("rail/") and f.is_file():
+                    code = self.file_lines(f, limit=30)
+                    out.append((f"  ── {part} ──", "border"))
+                    for i, line in enumerate(code[:30], 1):
+                        out.append((f"  {i:3d} │ {line}", "code"))
+                    if len(code) > 30:
+                        out.append(("  …（全文は「採点基準・検査コードを見る」で確認）", "muted"))
         return out
 
     # ---- 画面 ----
@@ -651,13 +755,38 @@ class UI:
                     i.detail = list(i.detail) + ["", (self.notice, "yellow")]
             items += more
             done = sum(v.status(g) == core.ACHIEVED for g in st["goals"]) if st else 0
-            state = f"達成 {done}/{len(st['goals'])}" if st else "準備中（まだ承認していません）"
+            if st:
+                total = len(st["goals"])
+                fill = round(10 * done / total) if total else 0
+                bar = "█" * fill + "░" * (10 - fill)
+                state = f"達成 {done}/{total}  {bar}"
+            else:
+                state = "準備中（まだ承認していません）"
             return f"railsearch   {self.rail.root.name}   {state}", items
 
         while True:
             item = self.menu("home", build)
             if item is None or item.act() == QUIT:
                 return
+
+    def check_one(self, gid):
+        """1つの目標だけ検査して、合格しても生出力まで見せる。"""
+        def run_one(rail, _):
+            st = rail.state()
+            rail.guard(st)
+            g = core.view(rail, st).goal(gid)
+            print(f"{gid} を検査しています…", flush=True)
+            r, tail = core.run_check(rail, g)
+            rail.guard(st)
+            rail.record("check", goal=gid, key=core.check_key(g, st["files"]), **r)
+            print(f"  {core.result_text(r)}")
+            if tail:
+                print("\n== 検査の出力 ==")
+                print("\n".join("  | " + x for x in tail))
+            else:
+                print("  （出力なし）")
+
+        self.run(f"{gid} の検査", run_one)
 
     def goal(self, gid):
         def build():
@@ -667,10 +796,13 @@ class UI:
             items = []
             if g["decide"] != "auto":
                 if s != core.ACHIEVED:
-                    items.append(Item("accept", "達成と認める", lambda: self.run(f"{gid} を達成と認める", core.cmd_accept, goal=gid), info))
-                items.append(Item("reject", "理由を付けて未達に戻す", lambda: self.reject(gid), info))
+                    items.append(Item("accept", "達成と認める", lambda: self.run(f"{gid} を達成と認める", core.cmd_accept, goal=gid), info, "green"))
+                items.append(Item("reject", "理由を付けて未達に戻す", lambda: self.reject(gid), info, "yellow"))
+            items.append(Item("criteria", "採点基準・検査コードを見る", lambda: self.plan_goal(g), info, "cyan"))
+            if "check" in g:
+                items.append(Item("check_one", "この目標だけ今すぐ検査する（出力を見る）", lambda: self.check_one(gid), info))
             for q in v.open_questions(gid):
-                items.append(Item(q, "質問に答える: " + v.questions[q]["text"], lambda q=q: self.answer(q), info))
+                items.append(Item(q, "質問に答える: " + v.questions[q]["text"], lambda q=q: self.answer(q), info, "yellow"))
             items += [Item("ai", "この目標について AI に指示する", lambda: self.ask_ai(gid), info), Item("back", "戻る", None, info)]
             return f"[{s}] {gid} {g['goal']}", items
 

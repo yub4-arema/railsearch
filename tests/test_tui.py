@@ -291,14 +291,21 @@ def whole_research():
     s.press("\x1b[F", RIGHT, ENTER)
     s.wait("passphrase")
     s.press("wrong" + ENTER)
+    s.wait("パスフレーズが違います")
+    ok("パスフレーズを間違えたら、もう一度打たせてくれる", "あと 2 回" in s.text(), s.text())
+    s.press("wrong" + ENTER)
+    s.wait("あと 1 回")
+    s.press("wrong" + ENTER)
     s.wait("署名されなかった")
-    ok("パスフレーズを間違えても、画面に戻って理由が出る", True)
+    ok("間違え続ければ、画面に戻って理由が出る", True)
     s.press(ENTER)
     s.wait("準備中")
     s.go("中身を見て承認する")
     s.wait("署名する")
     s.press("\x1b[F", RIGHT, ENTER)
     s.wait("passphrase")
+    s.press("wrong" + ENTER)
+    s.wait("パスフレーズが違います")
     s.press(PASS + ENTER)
     s.wait("承認しました")
     s.press(ENTER)
@@ -521,14 +528,38 @@ def keys():
                 out += os.read(fd, 65536)
             except OSError:
                 break
-        before, after = out.split(b"\x1b[?1049h")[0], out.split(b"CODE=0")[-1].split(b"FINISHED")[0]
+        before, after = out.split(b"\x1b[?1049h")[0].replace(b"\x1b]11;?\x1b\\", b""), out.split(b"CODE=0")[-1].split(b"FINISHED")[0]
         ok("終わった後、端末の設定が元どおり", before.split() == after.split() and b"\x1b[?1049l" in out, (before, after))
+
+
+def theme():
+    print("\n配色")
+    sys.path.insert(0, str(test_rail.ROOT / "rail")) if hasattr(test_rail, "ROOT") else sys.path.insert(0, "rail")
+    import tui
+    old = os.environ.get("RAIL_THEME")
+    try:
+        os.environ["RAIL_THEME"] = "light"
+        ok("白い端末と指定すれば、白い端末用の配色になる", tui.is_light_background())
+        tui.set_theme(True)
+        sel, norm = tui.paint("x", "btn_sel"), tui.paint("x", "ink")
+        ok("白い端末では、選んだボタンは暗い面に明るい文字、ふつうの文字は濃い", "48;5;235" in sel and "38;5;232" in norm, (sel, norm))
+        os.environ["RAIL_THEME"] = "dark"
+        ok("黒い端末と指定すれば、そちらになる", not tui.is_light_background())
+        os.environ.pop("RAIL_THEME")
+        os.environ["COLORFGBG"] = "0;15"
+        ok("RAIL_THEME がなければ COLORFGBG で決める", tui.is_light_background())
+    finally:
+        tui.set_theme(False)
+        os.environ.pop("COLORFGBG", None)
+        if old is not None:
+            os.environ["RAIL_THEME"] = old
 
 
 if __name__ == "__main__":
     for f in (sys.stdout, sys.stderr):
         f.reconfigure(encoding="utf-8")
     try:
+        theme()
         whole_research()
         keys()
     finally:

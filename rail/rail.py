@@ -370,8 +370,13 @@ class Rail:
         try:
             tmp.write_bytes(dump(body).encode())
             print("\nよければ鍵のパスフレーズを入力してください（やめるなら Ctrl+C）。", flush=True)
-            if self.ssh("-q", "-Y", "sign", "-n", "railsearch", "-f", str(self.key), str(tmp)).returncode or not sig.exists():
-                raise Refuse("署名されなかったので、何も変えていません（パスフレーズが違うか、途中でやめたため）。")
+            for left in range(TRIES - 1, -1, -1):
+                sig.unlink(missing_ok=True)
+                if not self.ssh("-q", "-Y", "sign", "-n", "railsearch", "-f", str(self.key), str(tmp)).returncode and sig.exists():
+                    break
+                if not left:
+                    raise Refuse("署名されなかったので、何も変えていません（パスフレーズが違うか、途中でやめたため）。")
+                print(f"\nパスフレーズが違います。もう一度入力してください（あと {left} 回。やめるなら Ctrl+C）。", flush=True)
             with self.lock():
                 self._append({**body, "sig": sig.read_text("utf-8").replace("\r\n", "\n")})
         finally:
@@ -414,6 +419,9 @@ class Rail:
         if r.returncode == 0:
             raise Refuse(f"{self.key} にパスフレーズがなく、AI も承認できてしまいます。"
                          f"`ssh-keygen -p -f \"{self.key}\"` で付けてから、やり直してください。")
+
+
+TRIES = 3  # 署名のパスフレーズを打てる回数
 
 
 def fingerprint(pub):

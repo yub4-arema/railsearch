@@ -45,6 +45,49 @@ PALETTE = {
     "cyan": ("38;5;250", "38;2;196;196;196"),
     "accent": ("38;5;254", "38;2;232;232;232"),
 }
+# 白い背景の端末用。同じ名前で、濃い文字と明るい面にする
+LIGHT = {
+    "ink": ("38;5;232", "38;2;20;20;20"),
+    "sub": ("38;5;238", "38;2;80;80;80"),
+    "dim": ("38;5;241", "38;2;105;105;105"),
+    "muted": ("38;5;244", "38;2;130;130;130"),
+    "border": ("38;5;250", "38;2;200;200;200"),
+    "rev": ("48;5;254;38;5;232;1", "48;2;232;232;232;38;2;17;17;17;1"),
+    "panel": ("38;5;236", "38;2;50;50;50"),
+    "panel_head": ("38;5;243", "38;2;110;110;110"),
+    "code_bg": ("48;5;255;38;5;238", "48;2;243;243;243;38;2;60;60;60"),
+    "bar": ("38;5;241", "38;2;100;100;100"),
+    "bar_brand": ("38;5;232;1", "38;2;20;20;20;1"),
+    "key": ("38;5;235", "38;2;40;40;40"),
+    "btn": ("48;5;253;38;5;238", "48;2;225;225;225;38;2;60;60;60"),
+    "btn_sel": ("48;5;235;38;5;255;1", "48;2;34;34;34;38;2;250;250;250;1"),
+    "red": ("38;5;124", "38;2;176;40;40"),
+    "green": ("38;5;28", "38;2;30;120;60"),
+    "yellow": ("38;5;130", "38;2;150;100;10"),
+    "magenta": ("38;5;232;1", "38;2;20;20;20;1"),
+    "cyan": ("38;5;238", "38;2;70;70;70"),
+    "accent": ("38;5;232", "38;2;20;20;20"),
+}
+DARK = dict(PALETTE)
+
+
+def set_theme(light):
+    """配色を、白い背景用か黒い背景用に切り替える。"""
+    LIGHT_ON[0] = bool(light)
+    PALETTE.update(LIGHT if light else DARK)
+
+
+def is_light_background(term=None):
+    """端末の背景が明るいか。RAIL_THEME=light|dark が最優先。次に COLORFGBG、最後に端末へ背景色を尋ねる（OSC 11）。"""
+    want = os.environ.get("RAIL_THEME", "").lower()
+    if want in ("light", "dark"):
+        return want == "light"
+    bg = os.environ.get("COLORFGBG", "").split(";")[-1]
+    if bg.isdigit():
+        return int(bg) in (7, 15)
+    return term.background_is_light() if term else False
+
+
 PRESETS = {  # 対話は最後に、自走は標準入力で、AI への言葉を渡す
     "claude": ("claude", "claude -p --permission-mode auto"),
     "codex": ("codex --add-dir {home}", "codex exec --sandbox workspace-write --add-dir {home} -"),
@@ -90,12 +133,16 @@ LOGO = (
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 GRAD_STOPS = ((240, 240, 240), (168, 168, 168), (112, 112, 112))
 GRAD_256 = (254, 251, 248, 245, 243)
+LIGHT_STOPS = ((30, 30, 30), (90, 90, 90), (150, 150, 150))
+LIGHT_256 = (233, 236, 239, 242, 245)
+LIGHT_ON = [False]  # 白い背景の配色にしているか
 
 
-def gradient(text, stops=GRAD_STOPS, bg=None):
+def gradient(text, stops=None, bg=None):
     """oh-my-logo 風の横グラデーション。NO_COLOR なら太字のみ。"""
     if os.environ.get("NO_COLOR"):
         return f"\x1b[1m{text}\x1b[0m"
+    stops = stops or (LIGHT_STOPS if LIGHT_ON[0] else GRAD_STOPS)
     n = max(len(text) - 1, 1)
     bg_code = f"48;2;{bg[0]};{bg[1]};{bg[2]};" if (bg and TRUECOLOR) else (f"48;5;{bg};" if isinstance(bg, int) else "")
     out = []
@@ -113,7 +160,8 @@ def gradient(text, stops=GRAD_STOPS, bg=None):
             b = round(stops[idx][2] + (stops[idx + 1][2] - stops[idx][2]) * f)
             out.append(f"\x1b[{bg_code}38;2;{r};{g};{b};1m{ch}\x1b[0m")
         else:
-            c256 = GRAD_256[min(int(t * len(GRAD_256)), len(GRAD_256) - 1)]
+            shades = LIGHT_256 if LIGHT_ON[0] else GRAD_256
+            c256 = shades[min(int(t * len(shades)), len(shades) - 1)]
             out.append(f"\x1b[{bg_code}38;5;{c256};1m{ch}\x1b[0m")
     return "".join(out)
 
@@ -185,6 +233,26 @@ class Terminal:
                 new[6][t.VMIN], new[6][t.VTIME] = 1, 0
             t.tcsetattr(self.fd, t.TCSADRAIN, new)
         self.forget_keys()
+
+    def background_is_light(self):
+        """端末に背景色を尋ねる。答えない端末では、暗いものとして扱う。"""
+        if self.nt or not self.out.isatty():
+            return False
+        self.mode("screen")
+        try:
+            self.out.write("\x1b]11;?\x1b\\")
+            self.out.flush()
+            self.buf = b""
+            end = time.monotonic() + 0.3
+            while time.monotonic() < end and not re.search(rb"\x1b\\|\x07", self.buf):
+                self._fill(0.05)
+            m = re.search(rb"rgb:([0-9a-f]+)/([0-9a-f]+)/([0-9a-f]+)", self.buf, re.I)
+        finally:
+            self.forget_keys()
+        if not m:
+            return False
+        r, g, b = (int(x, 16) / (16 ** len(x) - 1) for x in m.groups())
+        return 0.299 * r + 0.587 * g + 0.114 * b > 0.5
 
     def forget_keys(self):
         """待っている間に打たれたキーを捨てる。戻った画面で勝手に動かさないため。"""
@@ -1257,6 +1325,7 @@ def main(module, rail):
     global core
     core = module
     ui = UI(rail)
+    set_theme(is_light_background(ui.term))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     ui.term.enter()
     try:

@@ -19,28 +19,36 @@ import unicodedata
 
 core = None  # rail.py の中身
 QUIT = "quit"
-STYLES = {
-    "bold": "1",
-    "dim": "38;5;244",
-    "rev": "48;5;237;1",
-    "red": "38;5;210",
-    "green": "38;5;114",
-    "yellow": "38;5;222",
-    "magenta": "38;5;212",
-    "cyan": "38;5;117",
-    "accent": "38;5;111",
-    "muted": "38;5;242",
-    "border": "38;5;239",
-    "bar": "48;5;235;38;5;252",
-    "bar_brand": "48;5;235;38;5;111;1",
-    "key": "48;5;238;38;5;254;1",
-    "btn": "48;5;237;38;5;252",
-    "btn_sel": "48;5;111;38;5;16;1",
-    "code": "38;5;250",
-    "badge_ok": "48;5;22;38;5;157;1",
-    "badge_wait": "48;5;89;38;5;225;1",
-    "badge_held": "48;5;94;38;5;229;1",
-    "badge_unmet": "48;5;238;38;5;250",
+TRUECOLOR = os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit")
+# (256-color, truecolor) — OpenCode 風の 3 段階ダークサーフェス + ウォームアクセント
+PALETTE = {
+    "bold": ("1", "1"),
+    "dim": ("38;5;245", "38;2;140;146;164"),
+    "muted": ("38;5;240", "38;2;92;98;116"),
+    "text": ("38;5;252", "38;2;226;230;240"),
+    "rev": ("48;5;236;38;5;255;1", "48;2;34;38;49;38;2;245;247;252;1"),
+    "bg": ("48;5;233;38;5;252", "48;2;14;15;20;38;2;226;230;240"),
+    "panel": ("48;5;234;38;5;252", "48;2;22;24;31;38;2;220;224;235"),
+    "panel_head": ("48;5;234;38;5;216;1", "48;2;22;24;31;38;2;250;178;131;1"),
+    "code_bg": ("48;5;234;38;5;251", "48;2;22;24;31;38;2;208;214;228"),
+    "code_num": ("48;5;234;38;5;240", "48;2;22;24;31;38;2;92;98;116"),
+    "red": ("38;5;204", "38;2;224;108;117"),
+    "green": ("38;5;114", "38;2;127;216;143"),
+    "yellow": ("38;5;215", "38;2;245;167;66"),
+    "magenta": ("38;5;211", "38;2;243;139;168"),
+    "cyan": ("38;5;75", "38;2;92;156;245"),
+    "accent": ("38;5;216", "38;2;250;178;131"),
+    "border": ("38;5;237", "38;2;45;49;63"),
+    "bar": ("48;5;234;38;5;248", "48;2;20;22;28;38;2;180;186;200"),
+    "bar_brand": ("48;5;234;38;5;216;1", "48;2;20;22;28;38;2;250;178;131;1"),
+    "key": ("48;5;237;38;5;254;1", "48;2;40;44;56;38;2;235;238;246;1"),
+    "btn": ("48;5;236;38;5;250", "48;2;34;38;49;38;2;200;206;220"),
+    "btn_sel": ("48;5;216;38;5;16;1", "48;2;250;178;131;38;2;14;15;20;1"),
+    "code": ("38;5;251", "38;2;208;214;228"),
+    "badge_ok": ("48;5;22;38;5;157;1", "48;2;26;56;38;38;2;127;216;143;1"),
+    "badge_wait": ("48;5;52;38;5;218;1", "48;2;64;28;42;38;2;243;139;168;1"),
+    "badge_held": ("48;5;58;38;5;222;1", "48;2;62;46;20;38;2;245;167;66;1"),
+    "badge_unmet": ("48;5;236;38;5;248", "48;2;34;38;49;38;2;160;166;182"),
 }
 PRESETS = {  # 対話は最後に、自走は標準入力で、AI への言葉を渡す
     "claude": ("claude", "claude -p --permission-mode auto"),
@@ -93,12 +101,12 @@ def paint(text, style):
         if no_color:
             if s == "bold":
                 codes.append("1")
-            elif s in ("dim", "muted", "border"):
+            elif s in ("dim", "muted", "border", "code_num"):
                 codes.append("2")
             elif s in ("rev", "btn_sel"):
                 codes.append("7")
-        elif s in STYLES:
-            codes.append(STYLES[s])
+        elif s in PALETTE:
+            codes.append(PALETTE[s][1 if TRUECOLOR else 0])
     return f"\x1b[{';'.join(codes)}m{text}\x1b[0m" if codes else text
 
 
@@ -336,18 +344,22 @@ class UI:
             table, here = [], 0
             for i, item in enumerate(items):
                 if item.head:
-                    table += [("", "")] * bool(table) + [(" ▸ " + item.head, "bold accent")]
+                    table += [("", "panel")] * bool(table) + [(" ▸ " + item.head, "panel_head")]
                 if i == pos:
                     here = len(table)
-                table.append(((" > " if i == pos else "   ") + core.clean(item.label), (item.style + " rev").strip() if i == pos else item.style))
+                row_style = ("rev " + item.style).strip() if i == pos else ("panel " + item.style).strip()
+                table.append(((" > " if i == pos else "   ") + core.clean(item.label), row_style))
             body = rows - 4
             wide = cols >= 96
-            left = min(max(cols * 2 // 5, 36), 58) if wide else cols
+            left = min(max(cols * 2 // 5, 36), 56) if wide else cols
             high = body if wide else min(len(table), max(body // 2, body - 8))
             top = max(0, min(here - high // 2, len(table) - high))
-            for r, (text, style) in enumerate(table[top:top + high]):
-                shown_text = pad(text, left) if "rev" in style.split() else fit(text, left)
-                parts.append((2 + r, 0, paint(shown_text, style)))
+            for r in range(high if wide else min(len(table), high)):
+                if r < len(table) - top:
+                    text, style = table[top + r]
+                else:
+                    text, style = "", "panel"
+                parts.append((2 + r, 0, paint(pad(text, left), style)))
             if wide:
                 for r in range(max(rows - 3, 0)):
                     parts.append((2 + r, left, paint("│", "border")))
@@ -357,10 +369,14 @@ class UI:
                     parts.append((2 + high, 0, paint("─" * cols, "border")))
                 y, x = 2 + high + 1, 1
             room = rows - 2 - y
-            detail = self.lines(items[pos].detail, max(cols - x - 1, 1))
+            rw = max(cols - x - 1, 1)
+            detail = self.lines(items[pos].detail, rw)
             scroll = max(0, min(scroll, len(detail) - room))
             for r, (text, style) in enumerate(detail[scroll:scroll + max(room, 0)]):
-                parts.append((y + r, x, paint(text, style)))
+                if style == "code_bg":
+                    parts.append((y + r, x, paint(pad(text, rw), "code_bg")))
+                else:
+                    parts.append((y + r, x, paint(text, style)))
             if len(detail) > room > 0:
                 info = f" {scroll + 1}–{min(scroll + room, len(detail))} / {len(detail)} 行（PgUp/PgDn）"
                 parts.append((rows - 2, x, paint(fit(info, max(cols - x - 1, 1)), "muted")))
@@ -628,15 +644,20 @@ class UI:
     def about(self, v, g):
         """目標の説明（1週間ぶりに見ても判断できるよう、推移と採点基準まで一望できる）。"""
         s = v.status(g)
-        badge = {core.ACHIEVED: ("●", "green"), core.WAITING: ("◉", "magenta"), core.HELD: ("◐", "yellow"), core.UNMET: ("○", "dim")}
-        icon, col = badge[s]
+        badge = {
+            core.ACHIEVED: ("●", "badge_ok"),
+            core.WAITING: ("◉", "badge_wait"),
+            core.HELD: ("◐", "badge_held"),
+            core.UNMET: ("○", "badge_unmet"),
+        }
+        icon, bstyle = badge[s]
         out = [
             (g["goal"], "bold"),
-            (f"{icon} [{s}]  決め方: {core.DECIDE[g['decide']]}", f"{col} bold"),
+            (f" {icon} [{s}]  決め方: {core.DECIDE[g['decide']]} ", bstyle),
             "",
-            ("▎ これなら達成", "cyan bold"),
+            ("▎ これなら達成", "accent bold"),
         ]
-        out += [f"  • {x}" for x in g["done"]] + ["", ("▎ これは違う", "cyan bold")] + [f"  • {x}" for x in g["not_done"]] + [""]
+        out += [f"  • {x}" for x in g["done"]] + ["", ("▎ これは違う", "accent bold")] + [f"  • {x}" for x in g["not_done"]] + [""]
         out += [(x, self.tint(x)) for x in v._progress(g, s)]
         for e in v.rejects:
             if e["goal"] == g["id"] and s != core.ACHIEVED:
@@ -673,11 +694,11 @@ class UI:
                 f = self.rail.root / part
                 if part.startswith("rail/") and f.is_file():
                     code = self.file_lines(f, limit=30)
-                    out.append((f"  ── {part} ──", "border"))
+                    out.append((f" {part}", "panel_head"))
                     for i, line in enumerate(code[:30], 1):
-                        out.append((f"  {i:3d} │ {line}", "code"))
+                        out.append((f" {i:3d} │ {line}", "code_bg"))
                     if len(code) > 30:
-                        out.append(("  …（全文は「採点基準・検査コードを見る」で確認）", "muted"))
+                        out.append((" …（全文は「採点基準・検査コードを見る」で確認）", "muted"))
         return out
 
     # ---- 画面 ----

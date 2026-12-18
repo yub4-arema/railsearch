@@ -87,6 +87,42 @@ def wrap(text, cols):
     return out + [line]
 
 
+LOGO = (
+    "█▀█ ▄▀█ █ █   █▀▀ █▀▀ ▄▀█ █▀█ █▀▀ █ █",
+    "█▀▄ █▀█ █ █   ▀▀█ █▀▀ █▀█ █▀▄ █   █▀█",
+    "▀ ▀ ▀ ▀ ▀ ▀▀▀ ▀▀▀ ▀▀▀ ▀ ▀ ▀ ▀ ▀▀▀ ▀ ▀",
+)
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+GRAD_STOPS = ((250, 178, 131), (243, 139, 168), (180, 190, 254), (92, 156, 245))
+GRAD_256 = (216, 211, 183, 147, 111, 75)
+
+
+def gradient(text, stops=GRAD_STOPS, bg=None):
+    """oh-my-logo 風の横グラデーション。NO_COLOR なら太字のみ。"""
+    if os.environ.get("NO_COLOR"):
+        return f"\x1b[1m{text}\x1b[0m"
+    n = max(len(text) - 1, 1)
+    bg_code = f"48;2;{bg[0]};{bg[1]};{bg[2]};" if (bg and TRUECOLOR) else (f"48;5;{bg};" if isinstance(bg, int) else "")
+    out = []
+    for i, ch in enumerate(text):
+        if ch == " ":
+            out.append(f"\x1b[{bg_code[:-1]}m \x1b[0m" if bg_code else " ")
+            continue
+        t = i / n
+        if TRUECOLOR:
+            seg = t * (len(stops) - 1)
+            idx = min(int(seg), len(stops) - 2)
+            f = seg - idx
+            r = round(stops[idx][0] + (stops[idx + 1][0] - stops[idx][0]) * f)
+            g = round(stops[idx][1] + (stops[idx + 1][1] - stops[idx][1]) * f)
+            b = round(stops[idx][2] + (stops[idx + 1][2] - stops[idx][2]) * f)
+            out.append(f"\x1b[{bg_code}38;2;{r};{g};{b};1m{ch}\x1b[0m")
+        else:
+            c256 = GRAD_256[min(int(t * len(GRAD_256)), len(GRAD_256) - 1)]
+            out.append(f"\x1b[{bg_code}38;5;{c256};1m{ch}\x1b[0m")
+    return "".join(out)
+
+
 def pad(text, cols):
     t = fit(text, cols)
     return t + " " * max(0, cols - width(t))
@@ -299,7 +335,11 @@ class UI:
     def frame(self, title, keys):
         """上の見出しバーと、下のキー案内バー。"""
         rows, cols = self.size()
-        head = paint(pad(" ◆ " + title, cols), "bar_brand")
+        head_bg = (20, 22, 28) if TRUECOLOR else 234
+        brand = " ◆ "
+        rest = fit(title, max(cols - width(brand), 0))
+        fill = " " * max(0, cols - width(brand) - width(rest))
+        head = gradient(brand, bg=head_bg) + paint(rest + fill, "bar_brand")
         rule = paint("─" * cols, "border")
         if isinstance(keys, (list, tuple)):
             used, foot = 1, paint(" ", "bar")
@@ -323,7 +363,7 @@ class UI:
                 out += [(y, style) for y in wrap(core.clean(x.expandtabs(4)), cols)]
         return out
 
-    def menu(self, name, build):
+    def menu(self, name, build, hero=None):
         """build() は (見出し, 項目)。選んだ項目を返す。戻るなら None。"""
         scroll, shown = 0, None
         title, items = build()
@@ -341,6 +381,13 @@ class UI:
                 hints.append(("Esc/←", "戻る"))
             hints += [("PgUp/PgDn", "説明を送る"), ("?", "説明"), ("q", "終了" if home else "戻る")]
             parts = self.frame(title, hints)
+            start = 2
+            if hero and rows >= 22 and cols >= 78:
+                hlines = hero(cols)
+                for idx, h in enumerate(hlines):
+                    parts.append((start + idx, 0, h))
+                parts.append((start + len(hlines), 0, paint("─" * cols, "border")))
+                start += len(hlines) + 1
             table, here = [], 0
             for i, item in enumerate(items):
                 if item.head:
@@ -349,7 +396,7 @@ class UI:
                     here = len(table)
                 row_style = ("rev " + item.style).strip() if i == pos else ("panel " + item.style).strip()
                 table.append(((" > " if i == pos else "   ") + core.clean(item.label), row_style))
-            body = rows - 4
+            body = max(rows - start - 2, 1)
             wide = cols >= 96
             left = min(max(cols * 2 // 5, 36), 56) if wide else cols
             high = body if wide else min(len(table), max(body // 2, body - 8))
@@ -359,15 +406,15 @@ class UI:
                     text, style = table[top + r]
                 else:
                     text, style = "", "panel"
-                parts.append((2 + r, 0, paint(pad(text, left), style)))
+                parts.append((start + r, 0, paint(pad(text, left), style)))
             if wide:
-                for r in range(max(rows - 3, 0)):
-                    parts.append((2 + r, left, paint("│", "border")))
-                y, x = 2, left + 2
+                for r in range(max(rows - start - 1, 0)):
+                    parts.append((start + r, left, paint("│", "border")))
+                y, x = start, left + 2
             else:
-                if 2 + high < rows - 1:
-                    parts.append((2 + high, 0, paint("─" * cols, "border")))
-                y, x = 2 + high + 1, 1
+                if start + high < rows - 1:
+                    parts.append((start + high, 0, paint("─" * cols, "border")))
+                y, x = start + high + 1, 1
             room = rows - 2 - y
             rw = max(cols - x - 1, 1)
             detail = self.lines(items[pos].detail, rw)
@@ -520,9 +567,10 @@ class UI:
 
     def busy_screen(self, title, text):
         rows, cols = self.size()
+        spin = SPIN[int(time.monotonic() * 10) % len(SPIN)]
         tail = text.rstrip().split("\n")[-(rows - 4):]
-        lines = self.lines([(t, self.tint(t)) for t in tail], cols - 3)
-        parts = self.frame(title, "動いています。Ctrl+C で止める")
+        lines = self.lines([(t, self.tint(t)) for t in tail], max(cols - 3, 1))
+        parts = self.frame(f"{spin} {title} — 動いています", [("Ctrl+C", "止める")])
         parts += [(2 + r, 1, paint(x, s)) for r, (x, s) in enumerate(lines[-(rows - 4):])]
         self.term.draw(self.blank(parts, rows))
 
@@ -704,8 +752,42 @@ class UI:
     # ---- 画面 ----
 
     def home(self):
+        counts = {"st": None, "v": None}
+
+        def hero(cols):
+            st, v = counts["st"], counts["v"]
+            gap = "    "
+            meta_w = max(cols - 2 - width(LOGO[0]) - len(gap), 0)
+            if st:
+                gs = st["goals"]
+                c_ok = sum(v.status(g) == core.ACHIEVED for g in gs)
+                c_wait = sum(v.status(g) == core.WAITING for g in gs)
+                c_held = sum(v.status(g) == core.HELD for g in gs)
+                c_unmet = sum(v.status(g) == core.UNMET for g in gs)
+                pct = round(100 * c_ok / len(gs)) if gs else 0
+                fill = round(12 * c_ok / len(gs)) if gs else 0
+                bar = gradient("█" * fill, ((250, 178, 131), (127, 216, 143))) + paint("░" * (12 - fill), "border")
+                line0 = paint(fit(self.rail.root.name, meta_w), "bold text")
+                if c_ok == len(gs) and gs:
+                    line1 = gradient("★ すべての目標を達成しました！", ((250, 178, 131), (127, 216, 143)))
+                else:
+                    line1 = (paint(f"● 達成 {c_ok}", "green") + "  "
+                             + paint(f"◉ 確認待ち {c_wait}", "magenta") + "  "
+                             + paint(f"◐ 保留 {c_held}", "yellow") + "  "
+                             + paint(f"○ 未達 {c_unmet}", "dim"))
+                line2 = bar + paint(f"  {pct}%  free exploration, zero drift", "muted")
+                right = (line0, line1, line2)
+            else:
+                right = (
+                    paint(fit(self.rail.root.name, meta_w), "bold text"),
+                    paint("◐ 準備中 — 目標と運用前提を詰めて承認しよう", "yellow"),
+                    paint("free exploration, zero drift from the thesis", "muted"),
+                )
+            return ["  " + gradient(LOGO[i]) + (gap + right[i] if meta_w >= 28 else "") for i in range(3)]
+
         def build():
             st, v, bad, draft, why = self.load()
+            counts["st"], counts["v"] = st, v
             premises = self.load_premise()
             items = []
             color = {core.ACHIEVED: "green", core.WAITING: "magenta", core.HELD: "yellow", core.UNMET: ""}
@@ -786,7 +868,7 @@ class UI:
             return f"railsearch   {self.rail.root.name}   {state}", items
 
         while True:
-            item = self.menu("home", build)
+            item = self.menu("home", build, hero=hero)
             if item is None or item.act() == QUIT:
                 return
 

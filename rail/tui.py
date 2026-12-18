@@ -582,6 +582,7 @@ class UI:
     def home(self):
         def build():
             st, v, bad, draft, why = self.load()
+            premises = self.load_premise()
             items = []
             color = {core.ACHIEVED: "green", core.WAITING: "magenta", core.HELD: "yellow", core.UNMET: ""}
             todo = []
@@ -594,13 +595,19 @@ class UI:
                 ai = ["ふだんは、使っている AI に「rail/RULES.md を読んで準備して」と頼めば、AI が目標と検査コードを書き、",
                       "例や決め方をあなたに確かめます。", "ここから AI を開くこともできます。閉じると、ここへ戻ります。"]
                 if draft:
-                    todo.append(Item("approve", f"中身を見て承認する（目標 {len(draft)} 個、検査コード {len(checks)} 個）", self.approve,
-                                     ["AI が書いた目標と検査コードを見て、鍵のパスフレーズで署名します。", "承認した後は、あなたの署名なしには変えられません。",
-                                      "初めてなら、先に鍵を作ります。AI に教えないパスフレーズを決めてください。", ""] + names))
+                    detail = ["AI が書いた目標と検査コードを見て、鍵のパスフレーズで署名します。", "承認した後は、あなたの署名なしには変えられません。",
+                              "初めてなら、先に鍵を作ります。AI に教えないパスフレーズを決めてください。", ""] + names
+                    if premises:
+                        detail += ["", "運用前提:"] + [f"  - {x}" for x in premises]
+                    todo.append(Item("approve", f"中身を見て承認する（目標 {len(draft)} 個、検査コード {len(checks)} 個）", self.approve, detail))
                 todo += [
                     Item("prepare", "AI と目標や検査コードを詰める" if draft else "AI に目標と検査コードを作ってもらう", self.prepare_ai, ai),
                     Item("goals", f"自分で目標を書く・直す（今 {len(draft)} 個）" if draft else "自分で目標を書く", self.goals,
                          ["研究の目標を、自分の言葉で書きます。", "「これなら達成」「これは違う」の例は、空けておけば AI が案を出します。", ""] + names),
+                    Item("premise", f"運用前提を書く・直す（今 {len(premises)} 件）" if premises else "運用前提を書く（任意）", self.premise,
+                         ["使える計算資源や担当分けなど、研究を通して守ってほしい前提を書きます。",
+                          "AGENTS.md や計画メモより優先されます。使わなければ空のままで構いません。", ""]
+                         + [f"  - {x}" for x in premises]),
                 ]
             else:
                 if bad:
@@ -631,6 +638,9 @@ class UI:
                          ["AI と話しながら進めるか、決めた回数だけ自走させます。", "", "進められる目標: " + ("、".join(can) or "なし（あなたの返事待ちか、すべて達成）")]),
                     Item("check", "今すぐ検査する", lambda: self.run("検査", core.cmd_check), ["すべての検査コードを動かして、結果を残します。"]),
                     Item("edit", "目標を足す・直す", self.goals, ["変えた後は、もう一度承認が要ります。"]),
+                    Item("premise", f"運用前提を書く・直す（今 {len(premises)} 件）" if premises else "運用前提を書く（任意）", self.premise,
+                         ["使える計算資源や担当分けなど、研究を通して守ってほしい前提を書きます。", "変えた後は、もう一度承認が要ります。", ""]
+                         + [f"  - {x}" for x in premises]),
                 ]
             if draft:
                 more.append(Item("plan", "計画を全部見る（目標・合格の数字・検査コード・データ）", self.plan,
@@ -708,6 +718,10 @@ class UI:
             if items:
                 items[0].head = "目標（合格の数字は「これなら達成」にあります）"
             root = self.rail.root / "rail"
+            if core.premise_text(self.rail):
+                pf = root / "PREMISE.md"
+                items.append(Item("pfrail/PREMISE.md", f"rail/PREMISE.md（{pf.stat().st_size:,} バイト）",
+                                  lambda f=pf: self.plan_file(f), ["rail/PREMISE.md"], head="運用前提"))
             files = sorted(f for f in root.rglob("*") if f.is_file() and f.name != ".gitkeep"
                            and "__pycache__" not in f.parts and f.relative_to(root).parts[0] in ("checks", "data", "docs"))
             for i, f in enumerate(files):
@@ -874,6 +888,50 @@ class UI:
             out += "\n[[goal]]\n" + "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in g.items())
         core.write_atomic(path, out.lstrip("\n").encode())
 
+    # ---- 運用前提を書く ----
+
+    def load_premise(self):
+        text = core.premise_text(self.rail)
+        if not text:
+            return []
+        return [re.sub(r"^\s*[-*]\s+", "", x).strip() for x in text.splitlines() if x.strip()]
+
+    def save_premise(self, items):
+        path = self.rail.root / "rail/PREMISE.md"
+        out = core.PREMISE_HEAD
+        if items:
+            out += "\n" + "".join((f"{x}\n" if x.startswith("#") else f"- {x}\n") for x in items)
+        core.write_atomic(path, out.encode())
+
+    def premise(self):
+        hint = "使える計算資源や担当分けなど、研究を通して守ってほしい運用前提を書きます。AGENTS.md やメモより優先されます。"
+        box = self.load_premise()
+        if not box and (text := self.write("運用前提", hint)):
+            box.append(text)
+            self.save_premise(box)
+
+        def edit(i):
+            text = self.write("運用前提", hint, "" if i is None else box[i], empty=i is not None)
+            if text is None:
+                return
+            if i is None:
+                box.append(text)
+            elif text:
+                box[i] = text
+            else:
+                del box[i]
+            self.save_premise(box)
+
+        def build():
+            return "運用前提（rail/PREMISE.md）", [
+                Item(i, x, lambda i=i: edit(i), ["Enter で直します。全部消して決めると、この項目を消します。"])
+                for i, x in enumerate(box)
+            ] + [Item("new", "前提を足す", lambda: edit(None), [hint]), Item("back", "戻る")]
+
+        self.at["premise"] = "back" if box else "new"
+        while (item := self.menu("premise", build)) and item.act:
+            item.act()
+
     # ---- AI ----
 
     def prepare_ai(self):
@@ -881,6 +939,7 @@ class UI:
         if text is not None:
             self.talk("rail/RULES.md を読んで「準備」をしてください。目標がまだなければ、私に聞いて rail/goals.toml に書いてください。"
                       "書かれている goal は私の言葉なので、言い換えないでください。"
+                      "計算資源や担当分けなどの運用前提があれば rail/PREMISE.md に書いてください。"
                       "例や検査コードの案ができたら、私に確かめてください。承認は、この会話を閉じた後に私がします。", text, "AI への指示（準備）")
 
     def ask_ai(self, gid=None):
@@ -895,7 +954,8 @@ class UI:
         if item is None:
             self.drafts[title] = text
         elif item.key == "talk":
-            self.talk("rail/RULES.md を読み、python rail/rail.py status で状態を見て、研究を続けてください。", say, title, text)
+            read = "rail/RULES.md と rail/PREMISE.md を読み" if core.premise_text(self.rail) else "rail/RULES.md を読み"
+            self.talk(f"{read}、python rail/rail.py status で状態を見て、研究を続けてください。", say, title, text)
         else:
             self.loop(say, title, text)
 

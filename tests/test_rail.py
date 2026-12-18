@@ -499,11 +499,51 @@ def environment():
         shutil.move(TMP / "key.bak", TMP / "home/.rail/key")
 
 
+def premise():
+    print("\n運用前提（rail/PREMISE.md）")
+    p = Project("premise-empty", goal("G1", "動く", "auto+human", "python rail/checks/g1.py"),
+                {"rail/checks/g1.py": MEASURE % "g1", "lab/g1.py": "print(1)\n"})
+    p.human("approve")
+    c, o = p.ai("status")
+    ok("空のひな形なら、status に運用前提の案内を出さない", c == 0 and "PREMISE.md" not in o, o)
+    c, o = p.ai("check")
+    ok("空のひな形なら、check に運用前提の案内を出さない", "PREMISE.md" not in o, o)
+
+    p = Project("premise-set", goal("G1", "動く", "auto+human", "python rail/checks/g1.py"),
+                {"rail/checks/g1.py": MEASURE % "g1", "lab/g1.py": "print(1)\n",
+                 "rail/PREMISE.md": "# 運用前提\n\n- GPU は gpu01〜04 を空いている台から使う\n- 担当を rail / test / code に分ける\n"})
+    c, o = p.human("approve")
+    ok("最初の承認で、運用前提の中身が出る", c == 0 and "gpu01〜04" in o and "rail / test / code" in o, o)
+    c, o = p.ai("status")
+    ok("運用前提があるとき、status に確認の案内が出る", c == 0 and "rail/PREMISE.md" in o, o)
+    c, o = p.ai("check")
+    ok("運用前提があるとき、check に確認の案内が出る", "rail/PREMISE.md" in o, o)
+    c, o = p.ai("ask", "G1", "確認です")
+    ok("運用前提があるとき、ask に確認の案内が出る", c == 0 and "rail/PREMISE.md" in o, o)
+    p.human("answer", "Q" + p.ai("status")[1].split("質問 Q")[1].split(":")[0], "はい")
+    p.write("lab/g1.py", "print(4)\n")
+    c, o = p.ai("review", "G1", "できました")
+    ok("運用前提があるとき、review に確認の案内が出る", c == 0 and "rail/PREMISE.md" in o, o)
+
+    p.write("lab/g1.py", "print(1)\n")
+    p.ai("check")
+    seen = p.root / "seen.txt"
+    p.write("fake_ai.py", f"import sys\nopen({str(seen)!r}, 'w', encoding='utf-8').write(sys.stdin.read())\n")
+    p.human("loop", "--rounds", "1", "--", sys.executable, "fake_ai.py")
+    ok("自走でも rail/PREMISE.md を読むよう渡す", "rail/PREMISE.md" in seen.read_text("utf-8"), seen.read_text("utf-8"))
+
+    p.write("rail/PREMISE.md", "# 運用前提\n\n- 勝手に変えた\n")
+    c, o = p.ai("check")
+    ok("AI が運用前提を勝手に変えると止まる", c == 3 and "rail/PREMISE.md" in o, o)
+    p.ai("restore")
+    ok("restore で運用前提も承認した姿に戻る", "gpu01〜04" in (p.root / "rail/PREMISE.md").read_text("utf-8"))
+
+
 if __name__ == "__main__":
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8")
     try:
-        for part in (accident, human_review, questions_and_loop, setup_rules, question_research, sharing, second_pc, environment):
+        for part in (accident, human_review, questions_and_loop, setup_rules, question_research, premise, sharing, second_pc, environment):
             part()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)

@@ -478,6 +478,7 @@ def environment():
         import select
         p = Project("tty", goal("G1", "動く", "human"))
         shutil.move(TMP / "home/.rail/key", TMP / "key.bak")
+        shutil.move(TMP / "home/.rail/key.pub", TMP / "key.pub.bak")
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(p.root)
@@ -497,6 +498,7 @@ def environment():
         code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
         ok("本物の端末で、鍵作りから承認まで通る", code == 0 and "承認しました" in out.decode(), out.decode("utf-8", "replace"))
         shutil.move(TMP / "key.bak", TMP / "home/.rail/key")
+        shutil.move(TMP / "key.pub.bak", TMP / "home/.rail/key.pub")
 
 
 def premise():
@@ -539,11 +541,175 @@ def premise():
     ok("restore で運用前提も承認した姿に戻る", "gpu01〜04" in (p.root / "rail/PREMISE.md").read_text("utf-8"))
 
 
+# 候補の検査コード: 成果物（フォルダ）ならその中の <目標>.txt、無名なら lab/<目標>.txt の数値を測る
+CAND_CHK = '''import os, sys
+cand = os.environ.get("RAIL_CANDIDATE")
+art = os.environ.get("RAIL_ARTIFACT")
+f = None
+if art and os.path.isdir(art):
+    f = os.path.join(art, "GID.txt")
+elif not cand and not art:
+    f = "lab/GID.txt"
+out = open(f).read().strip() if f and os.path.exists(f) else "0"
+if cand:
+    print("metric.noise=0.5")
+    os.makedirs("lab", exist_ok=True)
+    with open("lab/seen.txt", "a") as fh:
+        fh.write("GID|" + str(cand) + "|" + str(art or "-") + "\\n")
+print("score=" + out)
+raise SystemExit(float(out) < 3)
+'''
+
+
+def competition():
+    print("\n候補の競争（check -c / board / champion）")
+
+    def chk(gid):
+        return CAND_CHK.replace("GID", gid)
+
+    p = Project("compete", goal("G1", "一つ目", check="python rail/checks/g1.py") + goal("G2", "二つ目", check="python rail/checks/g2.py")
+                + goal("G3", "人間が見る", "human"),
+                {"rail/checks/g1.py": chk("G1"), "rail/checks/g2.py": chk("G2")})
+    p.human("approve")
+
+    # 1. 候補なし: いつもどおりの出力
+    c, o = p.ai("check")
+    ok("候補なしの check は未達で終了コード 1、候補ボードも出ない", c == 1 and "候補ボード" not in o, o)
+    c, before = p.ai("status")
+    ok("候補なしの status に候補ボードは出ない", c == 0 and "候補ボード" not in before, before)
+
+    # 2. check -c: 環境変数、metric、artifact の指紋（フォルダとファイル）
+    for cand, g1, g2 in (("v1", "4", "4"), ("v2", "4", "1")):
+        p.write(f"art/{cand}/G1.txt", g1 + "\n")
+        p.write(f"art/{cand}/G2.txt", g2 + "\n")
+    c, o = p.ai("check", "-c", "v1", "--artifact", "art/v1", "--note", "最初の候補")
+    ok("全部合格の候補は終了コード 0 で、ボードへの案内が出る", c == 0 and "候補 v1: 合格 2/2" in o and "board" in o, o)
+    seen = (p.root / "lab/seen.txt").read_text("utf-8")
+    ok("RAIL_CANDIDATE と RAIL_ARTIFACT が検査コードに届く", "G1|v1|" in seen and "G2|v1|" in seen
+       and re.search(r"G1\|v1\|.*art.{0,3}v1", seen), seen)
+    logdata = b"".join(f.read_bytes() for f in (p.root / "rail/log").glob("*.jsonl"))
+    ev = [json.loads(x) for x in logdata.decode().splitlines()]
+    v1 = [e for e in ev if e.get("candidate") == "v1"]
+    import hashlib
+    def fsha(rel):
+        return hashlib.sha256((p.root / rel).read_bytes()).hexdigest()
+    want = hashlib.sha256(("G1.txt\n" + fsha("art/v1/G1.txt") + "\n" + "G2.txt\n" + fsha("art/v1/G2.txt") + "\n").encode()).hexdigest()
+    ok("metric と artifact の指紋が記録に残る", all(e.get("metrics") == {"noise": "0.5"} for e in v1)
+       and all(e.get("artifact_sha256") == want and e.get("artifact") == "art/v1" for e in v1)
+       and all(e.get("note") == "最初の候補" for e in v1), v1)
+    ok("記録に PC のフォルダの絶対パスが残らない", str(TMP).encode() not in logdata and str(Path.home()).encode() not in logdata, logdata[:400])
+    p.write("model.bin", "weights\n")
+    c, o = p.ai("check", "-c", "v1f", "--artifact", "model.bin", "--goal", "G1")
+    ev = [json.loads(x) for x in b"".join(f.read_bytes() for f in (p.root / "rail/log").glob("*.jsonl")).decode().splitlines()]
+    v1f = [e for e in ev if e.get("candidate") == "v1f"]
+    ok("ファイルの成果物も指紋が残る", len(v1f) == 1 and v1f[0].get("artifact") == "model.bin"
+       and v1f[0].get("artifact_sha256") == hashlib.sha256(b"weights\n").hexdigest(), (o, v1f))
+
+    # 3. 候補の成績は、ふつうの達成判定を汚染しない
+    c, after = p.ai("status")
+    ok("候補が合格しても無名の達成判定は変わらず、1行の案内が足されるだけ",
+       "[未達] G1" in after and [x for x in after.splitlines() if x.strip() and not x.startswith("候補ボード:")]
+       == [x for x in before.splitlines() if x.strip()] and "候補ボード: " in after, (before, after))
+    c, o = p.ai("check")
+    ok("ふつうの check は変わらず終了コード 1", c == 1, o)
+    ev = [json.loads(x) for x in b"".join(f.read_bytes() for f in (p.root / "rail/log").glob("*.jsonl")).decode().splitlines()]
+    ok("ふつうの check の記録には candidate も note も載らない",
+       all("candidate" not in e and "note" not in e and "artifact" not in e for e in ev if e["event"] == "check" and "candidate" not in e), ev[-3:])
+
+    # 4. board: 順位、--json、--goal の部分検査
+    c, o = p.ai("check", "-c", "v2", "--artifact", "art/v2")
+    ok("一部だけ合格の候補は終了コード 1", c == 1 and "候補 v2: 合格 1/2" in o, o)
+    c, o = p.ai("check", "-c", "v3", "--artifact", "art/v1", "--goal", "G1")
+    ok("--goal で一部だけ検査できる", c == 1 and "候補 v3: 合格 1/2（1 件測定済み）" in o, o)
+    c, o = p.ai("check", "--goal", "G1")
+    ok("--goal だけなら無名のまま部分検査", c == 1 and "全体:" in o, o)
+    c, o = p.ai("check", "--goal", "G3")
+    ok("検査コードのない目標は --goal で選べない", c == 2 and "検査コードがありません" in o, o)
+    c, o = p.ai("check", "--goal", "ZZZ")
+    ok("ない目標は --goal で選べない", c == 2 and "ZZZ" in o, o)
+    c, o = p.ai("board")
+    pos = {n: o.find(" " + n + " ") for n in ("v1", "v2", "v3")}
+    ok("board は合格数 → 測定数の順で、未測定は - が出る",
+       c == 0 and 0 < pos["v1"] < pos["v2"] < pos["v3"] and "G2:-" in o and "候補ボード" in o, o)
+    ok("候補なしの案内は出ない", "まだありません" not in o, o)
+    c, o = p.ai("board", "--json")
+    data = json.loads(o.strip().splitlines()[-1])
+    mine = {x["name"]: x for x in data["candidates"]}
+    ok("board --json が機械向けに読める", data["champion"] is None and data["goals"] == ["G1", "G2"]
+       and mine["v1"]["passed"] == 2 and mine["v3"]["goals"]["G2"] is None and mine["v3"]["measured"] == 1, o)
+
+    # 5. champion は人間だけ。AI・鍵のない PC・存在しない候補は拒否
+    c, o = p.ai("champion", "v2")
+    ok("AI は champion にできない", c == 2 and "人間だけ" in o, o)
+    c, o = p.human("champion", "zzz")
+    ok("存在しない候補は champion にできない", c == 2 and "ありません" in o, o)
+    c, o = p.human("champion", "v2")
+    ok("人間は champion にできる。結果が先に出る", c == 0 and "基準を記録しました" in o and "候補 v2: 合格 1/2" in o, o)
+
+    # 6. 基準の★と差分
+    c, o = p.ai("board")
+    line1 = next((x for x in o.splitlines() if " v1 " in x), "")
+    line2 = next((x for x in o.splitlines() if " v2 " in x), "")
+    ok("board に ★ と基準との差分が出る", line2.startswith("★ v2") and "+G2" in line1 and "-G" not in line1, o)
+    c, o = p.ai("status")
+    ok("status の1行案内に基準が出る", "基準: ★v2" in o, o)
+
+    # 7. 検査コードを変えて承認し直すと、旧候補は旧版になる
+    p.write("rail/checks/g2.py", chk("G2") + "\n# 改訂\n")
+    c, o = p.human("approve")
+    ok("検査コードの変更を承認できる", c == 0 and "承認しました" in o, o)
+    c, o = p.ai("board")
+    ok("旧候補はふつうの board から消える", "v1" not in o and "v2" not in o, o)
+    c, o = p.ai("board", "--all")
+    ok("board --all では旧版として見られる", "[旧版]" in o and "v1" in o and "v2" in o, o)
+    c, o = p.human("champion", "v1")
+    ok("旧版の候補は champion にできない", c == 2 and "ありません" in o, o)
+
+    # 9. 不正な名前と成果物
+    for bad in ("..", "a b", "a/b"):
+        c, o = p.ai("check", "-c", bad)
+        ok(f"候補の名前 {bad!r} は拒否", c == 2 and "不正" in o, o)
+    c, o = p.ai("check", "-c", "v9", "--artifact", "zzz-nothing")
+    ok("ない成果物は拒否", c == 2 and "成果物がありません" in o, o)
+    for extra in (["--note", "メモ"], ["--artifact", "art/v1"]):
+        c, o = p.ai("check", *extra)
+        ok(f"-c なしの {extra[0]} は拒否", c == 2 and "一緒に使ってください" in o, o)
+        c, o = p.ai("check", "--goal", "G1", *extra)
+        ok(f"--goal でも -c なしの {extra[0]} は拒否", c == 2 and "一緒に使ってください" in o, o)
+
+    # 8. 2台の PC で候補と champion が合わさる
+    a = Project("compshare", goal("G1", "一つ目", check="python rail/checks/g1.py"), {"rail/checks/g1.py": chk("G1")})
+    shutil.rmtree(TMP / "hub.git", ignore_errors=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(TMP / "hub.git")], check=True)
+    a.git("init", "-q", "-b", "main")
+    a.git("config", "core.autocrlf", "true")
+    a.human("approve")
+    a.write("art/w1/G1.txt", "4\n")
+    c, o = a.ai("check", "-c", "w1", "--artifact", "art/w1")
+    ok("共有用の候補を記録できる", c == 0, o)
+    a.human("champion", "w1")
+    a.save("a")
+    a.git("remote", "add", "origin", str(TMP / "hub.git"))
+    a.git("push", "-q", "-u", "origin", "main")
+    b = a.clone("compshare-b", "home-comp")
+    c, o = b.ai("board")
+    ok("clone した PC でも候補と ★ が見られる", c == 0 and "★ w1" in o and "w1" in o, o)
+    c, o = b.human("champion", "w1")
+    ok("承認者の鍵がない PC では champion にできない", c == 2 and "承認者の鍵がありません" in o, o)
+    b.write("art/w2/G1.txt", "1\n")
+    b.ai("check", "-c", "w2", "--artifact", "art/w2")
+    b.save("b")
+    b.git("push", "-q")
+    a.git("pull", "-q")
+    c, o = a.ai("board")
+    ok("別の PC の候補も記録が合わさる", c == 0 and "w2" in o and "★ w1" in o, o)
+
+
 if __name__ == "__main__":
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8")
     try:
-        for part in (accident, human_review, questions_and_loop, setup_rules, question_research, premise, sharing, second_pc, environment):
+        for part in (accident, human_review, questions_and_loop, setup_rules, question_research, premise, sharing, second_pc, environment, competition):
             part()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)

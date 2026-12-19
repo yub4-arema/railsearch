@@ -896,6 +896,12 @@ class UI:
                          ["使える計算資源や担当分けなど、研究を通して守ってほしい前提を書きます。", "変えた後は、もう一度承認が要ります。", ""]
                          + [f"  - {x}" for x in premises]),
                 ]
+                cands = v.candidates()
+                if cands:
+                    champ = v.champion()
+                    more.insert(2, Item("board", f"候補ボードを見る（{len(cands)} 件）", self.board,
+                                        ["AI が `check -c` で記録した候補の競争です。", f"基準: {'★' + champ if champ else 'なし'}、最高到達: {cands[0]['name']} {cands[0]['passed']}/{cands[0]['total']}",
+                                         "", "よい候補があれば、開いて「現在の基準にする」で署名します。"]))
             if draft:
                 more.append(Item("plan", "計画を全部見る（目標・合格の数字・検査コード・データ）", self.plan,
                                  ["rail/ の中身を、読むだけで開きます。承認の前でも後でも使えます。"]))
@@ -989,6 +995,77 @@ class UI:
 
         item = self.menu("changed", build)
         if item and item.act:
+            item.act()
+
+    # ---- 候補ボード ----
+
+    @staticmethod
+    def candidate_detail_lines(c, v):
+        out = [(f"{'★' if c['champion'] else ''}{c['name']}  合格 {c['passed']}/{c['total']}" + ("  [旧版]" if c["stale"] else ""), "bold")]
+        if c["note"]:
+            out.append(f"メモ: {c['note']}")
+        if c["artifact"]:
+            out.append(f"成果物: {c['artifact']}（sha256 {c['artifact_sha256'][:8]}…）")
+        out += ["", ("目標ごとの結果", "sub bold")]
+        for g in v.st["goals"]:
+            if "check" not in g:
+                continue
+            r = c["goals"][g["id"]]
+            if r is None:
+                out.append(f"  {g['id']}: 未測定")
+            else:
+                line = f"  {g['id']}: {core.result_text(r)}"
+                if r.get("metrics"):
+                    line += "（" + "、".join(f"{k}={x}" for k, x in r["metrics"].items()) + "）"
+                out.append((line, "green" if r["ok"] else "dim"))
+        if c["vs_champion"] and not c["champion"]:
+            vs = c["vs_champion"]
+            out += ["", ("現在の基準との比較", "sub bold")]
+            if vs["better"]:
+                out.append(("  勝っている: " + "、".join(vs["better"]), "green"))
+            if vs["worse"]:
+                out.append(("  負けている: " + "、".join(vs["worse"]), "yellow"))
+            if not vs["better"] and not vs["worse"]:
+                out.append("  測定済みの目標では互角")
+        return out
+
+    def board_candidate(self, name):
+        def build():
+            st = self.rail.state()
+            v = core.view(self.rail, st)
+            c = next((x for x in v.candidates(include_stale=True) if x["name"] == name), None)
+            if not c:
+                return f"候補 {name}", [Item("back", "戻る", None, ["この候補の記録はありません。"])]
+            info = self.candidate_detail_lines(c, v)
+            items = []
+            if not c["champion"] and not c["stale"]:
+                items.append(Item("champion", "現在の基準（champion）にする",
+                                  lambda: self.run(f"{name} を基準にする", core.cmd_champion, candidate=name),
+                                  info + ["", "あなたの署名で記録されます。AI には書き換えられません。"], "green"))
+            items.append(Item("back", "戻る", None, info))
+            return f"候補 {name}", items
+
+        self.at.pop("board_candidate", None)
+        while (item := self.menu("board_candidate", build)) and item.act:
+            item.act()
+
+    def board(self):
+        def build():
+            st = self.rail.state()
+            v = core.view(self.rail, st)
+            cands = v.candidates(include_stale=True)
+            items = []
+            for c in cands:
+                label = f"{'★' if c['champion'] else '  '} {c['name']}  {c['passed']}/{c['total']}" + ("  [旧版]" if c["stale"] else "")
+                items.append(Item(c["name"], label, lambda c=c: self.board_candidate(c["name"]),
+                                  self.candidate_detail_lines(c, v), "green" if c["champion"] else ""))
+            if items:
+                items[0].head = "候補（合格数順。旧版は現行の目標では測れません）"
+            items.append(Item("back", "戻る", None, [""], head="操作"))
+            return f"候補ボード（基準: {v.champion() or 'なし'}）", items
+
+        self.at.pop("board", None)
+        while (item := self.menu("board", build)) and item.act:
             item.act()
 
     # ---- 計画を読む（読むだけ） ----

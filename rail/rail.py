@@ -26,7 +26,7 @@ except ImportError:
 
 ACHIEVED, WAITING, HELD, UNMET = "達成", "人間確認待ち", "保留", "未達"
 DECIDE = {"auto": "自動", "auto+human": "自動 + 人間", "human": "人間"}
-HUMAN_EVENTS = ("approve", "accept", "reject", "answer")
+HUMAN_EVENTS = ("approve", "accept", "reject", "answer", "champion")
 ME = "python rail/rail.py"
 JUNK = {"__pycache__", ".DS_Store", "Thumbs.db", "desktop.ini"}
 BIG = 10 * 1024 * 1024  # これより大きいファイルは、指紋を覚えて読み直しを省き、承認の画面に中身を出さない
@@ -510,7 +510,58 @@ def check_key(goal, files):
     return digest([goal, {k: v for k, v in files.items() if k.startswith(("rail/checks/", "rail/data/"))}])
 
 
-def run_check(rail, goal):
+def valid_candidate(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[\w.-]{1,64}", name) or name in (".", "..") or ".." in name:
+        raise Refuse(f"候補の名前が不正です: {name!r}（英数字と _ . - の 1〜64 文字。「..」は使えません）")
+
+
+def artifact_digest(root, path_str):
+    """成果物の (表示ラベル, 指紋, パス)。リンクや読めないものは受け付けない。"""
+    p = Path(path_str)
+    if not p.is_absolute():
+        p = root / p
+    if p.is_symlink() or not p.exists():
+        raise Refuse(f"成果物がありません（リンクは使えません）: {path_str}")
+    p = p.resolve()
+
+    def digest_of(f):
+        try:
+            return file_id(f)
+        except OSError as e:
+            raise Refuse(f"成果物を読めません: {f.name}（{e}）")
+
+    if p.is_dir():
+        files = []
+        for base, dirs, names in os.walk(p):
+            here = Path(base)
+            dirs[:] = [d for d in dirs if d not in JUNK]
+            for d in dirs:
+                if (here / d).is_symlink():
+                    raise Refuse(f"成果物の中にリンクがあります: {(here / d).name}")
+            for n in names:
+                if n in JUNK:
+                    continue
+                f = here / n
+                if f.is_symlink() or not f.is_file():
+                    raise Refuse(f"成果物の中にリンクか、普通でないファイルがあります: {n}")
+                files.append(f)
+        if not files:
+            raise Refuse(f"成果物のフォルダの中にファイルがありません: {path_str}")
+        lines = [f"{f.relative_to(p).as_posix()}\n{digest_of(f)}\n" for f in sorted(files, key=lambda f: f.relative_to(p).as_posix())]
+        body = "".join(lines)
+        sha = hashlib.sha256(body.encode()).hexdigest()
+    elif p.is_file():
+        sha = digest_of(p)
+    else:
+        raise Refuse(f"成果物が普通のファイルでもフォルダでもありません: {path_str}")
+    try:
+        label = p.relative_to(root).as_posix()
+    except ValueError:
+        label = p.name  # 絶対パスは記録に残さない
+    return label, sha, p
+
+
+def run_check(rail, goal, candidate=None, artifact_path=None):
     """(記録する結果, 画面に出す出力の終わり)"""
     cmd = shlex.split(goal["check"])
     if cmd[0] in ("python", "python3"):
@@ -519,6 +570,10 @@ def run_check(rail, goal):
         local = rail.root / cmd[0]
         cmd[0] = str(local) if "/" in cmd[0] and local.exists() else shutil.which(cmd[0]) or cmd[0]
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
+    if candidate:
+        env["RAIL_CANDIDATE"] = candidate
+    if artifact_path:
+        env["RAIL_ARTIFACT"] = str(artifact_path)
     try:
         r = subprocess.run(cmd, cwd=rail.root, env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -526,7 +581,10 @@ def run_check(rail, goal):
     except OSError as e:
         out, code = f"起動できません: {e}", -1
     found = dict(re.findall(r"^(score|answer)=(.*?)\s*$", out, re.M))
+    metrics = dict(re.findall(r"^metric\.([\w.-]+)=(.*?)\s*$", out, re.M))
     result = {"ok": code == 0, "score": found.get("score"), "answer": found.get("answer")}
+    if metrics:
+        result["metrics"] = metrics
     return result, [clean(x)[:300] for x in out.splitlines()[-8:]]
 
 
@@ -548,6 +606,10 @@ class View:
         self.decisions = {e["goal"]: (i, e) for i, e in signed if e["event"] in ("accept", "reject")}
         self.answers = {e["question"]: e["text"] for _, e in signed if e["event"] == "answer"}
         self.questions = {e["question"]: e for _, e in self.events if e["event"] == "ask"}
+        self.champions = [(i, e) for i, e in signed if e["event"] == "champion"]
+
+    def champion(self):
+        return self.champions[-1][1]["candidate"] if self.champions else None
 
     def goal(self, gid):
         for g in self.st["goals"]:
@@ -555,9 +617,10 @@ class View:
                 return g
         raise Refuse(f"目標 {gid} はありません。ある目標: {'、'.join(g['id'] for g in self.st['goals'])}")
 
-    def results(self, goal):
+    def results(self, goal, candidate=None):
         key = check_key(goal, self.st["files"])
-        return [(i, e) for i, e in self.events if e["event"] == "check" and e["goal"] == goal["id"] and e["key"] == key]
+        return [(i, e) for i, e in self.events if e["event"] == "check" and e["goal"] == goal["id"] and e["key"] == key
+                and e.get("candidate") == candidate]
 
     def decision(self, goal):
         """(順番, 記録)。目標の書き方が変わったら「認める」は無効になるが、「戻す」は残る。"""
@@ -622,13 +685,19 @@ class View:
         if done < len(goals):
             can = self.open_goals()
             out.append(f"\n進められる目標: {'、'.join(can)}" if can else "\n進められる目標はありません。人間の返事を待って止まってください。")
+        cands = self.candidates()
+        if cands:
+            champ = self.champion()
+            best = cands[0]
+            base = f"基準: ★{champ}" if champ else "基準: なし"
+            out.append(f"\n候補ボード: {len(cands)} 件（{base}、最高到達: {best['name']} {best['passed']}/{best['total']}）→ {ME} board")
         return "\n".join(out)
 
     def _progress(self, goal, status):
         if goal["decide"] == "human":
             asked = any(e["event"] == "review" and e["goal"] == goal["id"] for _, e in self.events)
             return [] if asked or status == ACHIEVED else ["⚠ まだ一度も、人間に確認を頼んでいない"]
-        rs = [e for _, e in self.events if e["event"] == "check" and e["goal"] == goal["id"]]
+        rs = [e for _, e in self.events if e["event"] == "check" and e["goal"] == goal["id"] and e.get("candidate") is None]
         if not rs:
             return []
         shape = [(e["ok"], e["score"], e["answer"]) for e in rs]
@@ -643,6 +712,99 @@ class View:
             out.append(f"⚠ {len(rs)} 回検査して、一度も結果が動いていない" if len(rs) > 1 else "⚠ 承認のとき以外、一度も検査していない")
         return out
 
+    # ---- 候補の競争 ----
+
+    def candidates(self, include_stale=False):
+        """候補ごとの、現行の目標と検査コードでの成績。合格数の多い順。"""
+        checkable = [g for g in self.st["goals"] if "check" in g]
+        keys = {g["id"]: check_key(g, self.st["files"]) for g in checkable}
+        found = {}
+        for _, e in self.events:
+            if e["event"] != "check" or not e.get("candidate"):
+                continue
+            c = found.setdefault(e["candidate"], {"goals": {}, "last_t": 0, "note": None, "artifact": None, "artifact_sha256": None})
+            if e["t"] >= c["last_t"]:
+                c["last_t"] = e["t"]
+                for k in ("note", "artifact", "artifact_sha256"):
+                    if e.get(k) is not None:
+                        c[k] = e[k]
+            if e["goal"] in keys and e["key"] == keys[e["goal"]]:
+                c["goals"][e["goal"]] = {"ok": e["ok"], "score": e.get("score"), "answer": e.get("answer"), "metrics": e.get("metrics")}
+        champ = self.champion()
+        out = []
+        for name, c in found.items():
+            goals = {g["id"]: c["goals"].get(g["id"]) for g in checkable}
+            passed = sum(1 for r in goals.values() if r and r["ok"])
+            measured = sum(1 for r in goals.values() if r)
+            row = {"name": name, "champion": name == champ, "passed": passed, "measured": measured, "total": len(checkable),
+                   "stale": measured == 0, "last_t": c["last_t"], "note": c["note"], "artifact": c["artifact"],
+                   "artifact_sha256": c["artifact_sha256"], "goals": goals, "vs_champion": None}
+            out.append(row)
+        byname = {c["name"]: c for c in out}
+        base = byname.get(champ)
+        if base and not base["stale"]:
+            for c in out:
+                vs = {"better": [], "worse": [], "same": []}
+                for gid, r in c["goals"].items():
+                    b = base["goals"].get(gid)
+                    if r and b:
+                        if r["ok"] and not b["ok"]:
+                            vs["better"].append(gid)
+                        elif b["ok"] and not r["ok"]:
+                            vs["worse"].append(gid)
+                        else:
+                            vs["same"].append(gid)
+                c["vs_champion"] = vs
+        out.sort(key=lambda c: (c["stale"], -c["passed"], -c["measured"], -c["last_t"], c["name"]))
+        if not include_stale:
+            out = [c for c in out if not c["stale"]]
+        return out
+
+    def board_data(self, include_stale=False):
+        checkable = [g for g in self.st["goals"] if "check" in g]
+        return {"champion": self.champion(), "goals": [g["id"] for g in checkable],
+                "candidates": self.candidates(include_stale=include_stale)}
+
+    def board_text(self, include_stale=False):
+        cands = self.candidates(include_stale=include_stale)
+        if not cands:
+            return f"候補の記録はまだありません。`{ME} check -c <名前>` で記録できます。"
+        champ = self.champion()
+        checkable = [g for g in self.st["goals"] if "check" in g]
+        lines = [f"候補ボード（基準: {'★' + champ if champ else 'なし'}、目標: {'、'.join(g['id'] for g in checkable)}）"]
+        for c in cands:
+            cells = []
+            for g in checkable:
+                r = c["goals"][g["id"]]
+                if r is None:
+                    cells.append(f"{g['id']}:-")
+                else:
+                    cell = f"{g['id']}:{'✓' if r['ok'] else '✗'}"
+                    if r["score"] is not None:
+                        cell += f"({r['score']})"
+                    cells.append(cell)
+            line = f"{'★' if c['champion'] else ' '} {c['name']}  {c['passed']}/{c['total']}  " + " ".join(cells)
+            if c["vs_champion"] and not c["champion"]:
+                diff = "".join(f"+{x} " for x in c["vs_champion"]["better"]) + "".join(f"-{x} " for x in c["vs_champion"]["worse"])
+                if diff.strip():
+                    line += f"  対基準 {diff.strip()}"
+            if c["artifact_sha256"]:
+                line += f"  成果物 {c['artifact']}#{c['artifact_sha256'][:8]}"
+            if c["stale"]:
+                line += "  [旧版]"
+            line += "  " + time.strftime("%Y-%m-%d %H:%M", time.localtime(c["last_t"] / 1000))
+            if c["note"]:
+                line += f"  {c['note']}"
+            lines.append(line)
+            ms = []
+            for g in checkable:
+                r = c["goals"][g["id"]]
+                if r and r.get("metrics"):
+                    ms.append(f"{g['id']}: " + "、".join(f"{k}={v}" for k, v in r["metrics"].items()))
+            if ms:
+                lines.append("    指標: " + " / ".join(ms))
+        return "\n".join(lines)
+
 
 def view(rail, st):
     events = rail.events()
@@ -651,16 +813,25 @@ def view(rail, st):
 
 # ---- AI も使うコマンド ----
 
-def check_goals(rail, st, goals):
+def check_goals(rail, st, goals, candidate=None, note=None, artifact=None):
     """検査して記録する。検査コードが rail/ を壊したら、その結果は記録しない。"""
     out = {}
     for g in goals:
         print(f"{g['id']} を検査しています…", flush=True)
-        r, tail = run_check(rail, g)
+        r, tail = run_check(rail, g, candidate=candidate, artifact_path=artifact[2] if artifact else None)
         out[g["id"]] = r
         rail.guard(st)
-        rail.record("check", goal=g["id"], key=check_key(g, st["files"]), **r)
+        extra = {}
+        if candidate is not None:
+            extra["candidate"] = candidate
+        if note is not None:
+            extra["note"] = note
+        if artifact:
+            extra["artifact"], extra["artifact_sha256"] = artifact[0], artifact[1]
+        rail.record("check", goal=g["id"], key=check_key(g, st["files"]), **r, **extra)
         print(f"  {result_text(r)}")
+        if r.get("metrics"):
+            print("    指標: " + "、".join(f"{k}={v}" for k, v in r["metrics"].items()))
         if not r["ok"]:
             print("\n".join("    | " + x for x in tail))
     return out
@@ -707,11 +878,76 @@ def cmd_status(rail, a):
 
 def cmd_check(rail, a):
     st = rail.state()
-    check_all(rail, st)
+    candidate = getattr(a, "candidate", None)
+    note = getattr(a, "note", None)
+    art = getattr(a, "artifact", None)
+    want = getattr(a, "goal", None) or []
+    if not candidate and (note is not None or art):
+        raise Refuse("--note と --artifact は -c <候補名> と一緒に使ってください。")
+    if not candidate and not want:
+        check_all(rail, st)
+        v = view(rail, st)
+        print("\n" + v.text() + premise_note(rail))
+        if any(v.status(g) != ACHIEVED for g in st["goals"]):
+            raise SystemExit(1)
+        return
+    if candidate is not None:
+        valid_candidate(candidate)
+    artifact = artifact_digest(rail.root, art) if art else None
     v = view(rail, st)
+    goals = []
+    for gid in want:
+        g = v.goal(gid)
+        if "check" not in g:
+            raise Refuse(f"{gid} には検査コードがありません。")
+        goals.append(g)
+    if not want:
+        goals = [g for g in st["goals"] if "check" in g]
+    rail.guard(st)
+    check_goals(rail, st, goals, candidate=candidate, note=note, artifact=artifact)
+    v = view(rail, st)
+    if candidate:
+        mine = next((c for c in v.candidates() if c["name"] == candidate), None)
+        if mine:
+            print(f"\n候補 {candidate}: 合格 {mine['passed']}/{mine['total']}（{mine['measured']} 件測定済み）")
+            print(f"→ `{ME} board` でほかの候補と比較。人間が `{ME} champion {candidate}` で基準にできます。")
+            if mine["passed"] == mine["total"]:
+                return
+        raise SystemExit(1)
     print("\n" + v.text() + premise_note(rail))
     if any(v.status(g) != ACHIEVED for g in st["goals"]):
         raise SystemExit(1)
+
+
+def cmd_board(rail, a):
+    st = rail.state()
+    rail.guard(st)
+    v = view(rail, st)
+    print(dump(v.board_data(include_stale=a.all)) if a.json else v.board_text(include_stale=a.all))
+
+
+def cmd_champion(rail, a):
+    rail.need_signer()
+    st = rail.state()
+    rail.guard(st)
+    valid_candidate(a.candidate)
+    v = view(rail, st)
+    mine = next((c for c in v.candidates() if c["name"] == a.candidate), None)
+    if not mine:
+        raise Refuse(f"現行の候補に {a.candidate} はありません。`{ME} board` で確かめてください。")
+    print(f"候補 {a.candidate}: 合格 {mine['passed']}/{mine['total']}")
+    for g in st["goals"]:
+        if "check" not in g:
+            continue
+        r = mine["goals"][g["id"]]
+        print(f"  {g['id']}: " + ("未測定" if r is None else result_text(r)))
+    if mine["note"]:
+        print(f"  メモ: {mine['note']}")
+    if mine["artifact"]:
+        print(f"  成果物: {mine['artifact']}（sha256 {mine['artifact_sha256'][:8]}…）")
+    print(f"\n{a.candidate} を現在の基準（champion）にします。")
+    rail.sign("champion", candidate=a.candidate)
+    print("基準を記録しました。")
 
 
 def cmd_ask(rail, a):
@@ -967,6 +1203,8 @@ def main():
     commands = [
         ("status", cmd_status, "目標の状態を出す", []),
         ("check", cmd_check, "全目標を検査して、結果を残す（すべて達成なら終了コード 0）", []),
+        ("board", cmd_board, "候補の競争の一覧を出す", []),
+        ("champion", cmd_champion, "【人間】候補を現在の基準にする", ["candidate"]),
         ("ask", cmd_ask, "人間への質問を残し、その目標を保留にする", ["goal", "text"]),
         ("review", cmd_review, "人間に確認を頼む", ["goal", "text"]),
         ("restore", cmd_restore, "rail/ を承認した姿に戻す", []),
@@ -976,8 +1214,10 @@ def main():
         ("reject", cmd_reject, "【人間】理由を付けて未達に戻す", ["goal", "reason"]),
         ("answer", cmd_answer, "【人間】質問に答える", ["question", "text"]),
     ]
+    parsers = {}
     for name, fn, text, args in commands:
         s = sub.add_parser(name, help=text, description=text)
+        parsers[name] = s
         s.set_defaults(fn=fn)
         if args is None:
             s.add_argument("--rounds", type=int, required=True, help="最大の回数")
@@ -985,6 +1225,12 @@ def main():
             s.add_argument("command", nargs=argparse.REMAINDER)
         for x in args or []:
             s.add_argument(x, type=text_arg)
+    parsers["check"].add_argument("-c", "--candidate", help="候補の名前。付けると、その候補の成績として記録する")
+    parsers["check"].add_argument("--note", help="候補へのメモ")
+    parsers["check"].add_argument("--artifact", help="候補の成果物（ファイルかフォルダ）")
+    parsers["check"].add_argument("--goal", action="append", help="この目標だけ検査する（複数指定可）")
+    parsers["board"].add_argument("--all", action="store_true", help="旧版の候補も出す")
+    parsers["board"].add_argument("--json", action="store_true", help="機械向けに JSON で出す")
     rail = Rail(root)
     if len(sys.argv) == 1 and not copy.exists() and at_terminal() and sys.stdout.isatty():
         sys.dont_write_bytecode = True
